@@ -1,4 +1,4 @@
-import {useEffect, useRef} from 'react'
+import ToastShell from './motion/ToastShell'
 
 interface ErrorToastProps {
   message: string
@@ -7,16 +7,5 @@ interface ErrorToastProps {
 }
 
 export default function ErrorToast({message, onClose, variant = 'error'}: ErrorToastProps) {
-  const onCloseRef = useRef(onClose)
-  onCloseRef.current = onClose
-  useEffect(() => {
-    const timer = window.setTimeout(() => onCloseRef.current(), 3000)
-    return () => window.clearTimeout(timer)
-  }, [message])
-
-  return (
-      <div className={`error-toast${variant === 'success' ? ' success' : ''}`} onClick={onClose}>
-        {message}
-      </div>
-  )
+  return <ToastShell message={message} onClose={onClose} variant={variant} duration={3000}/>
 }

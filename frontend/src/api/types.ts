@@ -9,6 +9,7 @@ export interface StepDef {
     sort_order?: number
     type?: string
     has_decision_pkg?: boolean
+    awaiting_answer?: boolean
     token_prompt?: number
     token_cached?: number
     token_completion?: number
@@ -29,7 +30,7 @@ export interface TaskSummary {
     pause_level?: string
     assignee?: string
     auto_approve?: boolean
-    mode?: 'flow' | 'single'
+    mode?: 'flow' | 'superagent' | 'single'
     created_at: string
     updated_at: string
     steps: StepDef[]
@@ -48,7 +49,7 @@ export interface CreateTaskResult {
     task_type: string
     title: string
     steps?: StepDef[]
-    mode?: 'flow' | 'single'
+    mode?: 'flow' | 'superagent' | 'single'
 }
 
 export interface TaskDetail {
@@ -71,6 +72,10 @@ export interface StepStats {
     ttft_total_ms: number
     ttft_samples: number
     requests: number
+    token_prompt?: number
+    token_cached?: number
+    token_completion?: number
+    context_tokens?: number
 }
 
 export interface MonitorConversations {
@@ -98,6 +103,7 @@ export interface Message {
     input?: unknown
     output?: string
     round_num?: number
+    entity_id?: string | null
     created_at?: string
 }
 
@@ -138,6 +144,29 @@ export interface GateDoc {
     path: string
     content: string
     truncated: boolean
+    error?: string
+}
+
+export interface RouteStep {
+    step_id: string
+    title: string
+    type?: string
+    description?: string
+    required?: number | boolean
+    parallel_with?: string[] | null
+    human_attention?: string
+}
+
+export interface RouteFile {
+    path: string
+    status: 'new' | 'modify'
+}
+
+export interface GateRoute {
+    file: string
+    steps: RouteStep[]
+    files?: RouteFile[]
+    routes?: { file: string; steps: RouteStep[]; files?: RouteFile[] }[]
     error?: string
 }
 
@@ -225,6 +254,27 @@ export interface ConfigSave {
     mcpServers?: McpServerConfig[]
 }
 
+export interface LlmModelsResult {
+    ok: boolean
+    models?: string[]
+    error?: string
+}
+
+export interface LlmTestGroupResult {
+    name: string
+    model: string
+    ok: boolean
+    error?: string
+}
+
+export interface LlmTestGroupInput {
+    key: 'light' | 'power' | 'light2'
+    name?: string
+    baseUrl?: string
+    model?: string
+    apiKey?: string
+}
+
 export interface DailyTokenItem {
     date: string
     prompt: number
@@ -237,6 +287,7 @@ export interface DailyTokenUsage {
     days: number
     items: DailyTokenItem[]
 }
+
 
 export interface FsEntry {
     name: string
@@ -269,6 +320,7 @@ interface SseEventBase {
     command: string
     taskId: string
     seq: number
+    replay?: boolean
 }
 
 export interface StepStartEvent extends SseEventBase {
@@ -293,6 +345,7 @@ export interface ToolCallStartEvent extends SseEventBase {
     stepId: string
     callId: string
     entityId?: string
+    roundUid?: string
     toolName: string
     input: string
 }
@@ -302,6 +355,7 @@ export interface ToolCallResultEvent extends SseEventBase {
     stepId: string
     callId: string
     entityId?: string
+    roundUid?: string
     toolName: string
     output: string
 }
@@ -311,6 +365,7 @@ export interface ToolCallParamEvent extends SseEventBase {
     stepId: string
     callId: string
     entityId?: string
+    roundUid?: string
     delta: string
 }
 
@@ -363,7 +418,7 @@ export interface TaskUpdatedEvent extends SseEventBase {
 export interface StepStatsUpdatedEvent extends SseEventBase {
     command: 'stepStatsUpdated'
     stepId: string
-    stats: StepStats & { token_completion?: number }
+    stats: StepStats
 }
 
 export interface GateApprovalReadyEvent extends SseEventBase {
@@ -405,6 +460,12 @@ export interface RetryProgressEvent extends SseEventBase {
     stepId: string
     retryCount: number
     total: number
+}
+
+export interface MessagesTruncatedEvent extends SseEventBase {
+    command: 'messagesTruncated'
+    stepId: string
+    keptSeq: number
 }
 
 export interface RoundAbortedEvent extends SseEventBase {
@@ -464,6 +525,7 @@ export type SseEvent =
     | TaskUpdatedEvent
     | StepTokensUpdatedEvent
     | MessagesResetEvent
+    | MessagesTruncatedEvent
     | StepStatusEvent
     | RetryProgressEvent
     | RoundAbortedEvent

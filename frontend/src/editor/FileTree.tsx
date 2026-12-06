@@ -3,6 +3,7 @@ import {useCallback, useEffect, useState} from 'react'
 import {api} from '../api/client'
 import type {FsEntry} from '../api/types'
 import {Icon} from '../components/icons'
+import Collapse from '../components/motion/Collapse'
 
 interface FileTreeProps {
     onOpenFile: (path: string) => void
@@ -139,16 +140,14 @@ export default function FileTree({
             </span>
                         <span>{entry.name}</span>
                     </div>
-                    {isOpen && (
-                        <div>
-                            {loaded && children[fullPath].length === 0 && (
-                                <div className="ft-empty" style={rowPad(depth + 1)}>
-                                    （空）
-                                </div>
-                            )}
-                            {loaded && children[fullPath].map((c) => renderEntry(c, fullPath, depth + 1))}
-                        </div>
-                    )}
+                    <Collapse open={isOpen}>
+                        {loaded && children[fullPath].length === 0 && (
+                            <div className="ft-empty" style={rowPad(depth + 1)}>
+                                （空）
+                            </div>
+                        )}
+                        {loaded && children[fullPath].map((c) => renderEntry(c, fullPath, depth + 1))}
+                    </Collapse>
                 </div>
             )
         }

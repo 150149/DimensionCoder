@@ -78,7 +78,7 @@ class StateMachine:
             "pause_level": None,
             "assignee": assignee,
             "workspace_dir": workspace_dir,
-            "mode": mode if mode in ("flow", "single") else "flow",
+            "mode": mode if mode in ("flow", "single", "superagent") else "flow",
             "created_at": now,
             "steps": [],
         }
@@ -258,6 +258,9 @@ class StateMachine:
             return
         await self.storage.update_step_status(task_id, step_id, StepStatus.PENDING.value)
         await self._notify_task(task_id, step_id=step_id, status=StepStatus.PENDING.value)
+        await self._emit_status_change_event(
+            task_id, step_id, current_status, StepStatus.PENDING.value,
+            via="reset_step_for_continuation")
         await self.storage.append_event(task_id, {
             "event_type": "step_resumed",
             "step_id": step_id,
@@ -272,6 +275,22 @@ class StateMachine:
             "timestamp": self._now(),
         })
         logger.info(f"Step {step_id}: {current_status} → pending (continuation: {reason})")
+
+    async def _emit_status_change_event(self, task_id: str, step_id: str,
+                                        from_status: str, to_status: str,
+                                        via: str) -> None:
+        await self.storage.append_event(task_id, {
+            "event_type": "step_status_change",
+            "step_id": step_id,
+            "actor": EventActor.SYSTEM.value,
+            "content": {
+                "what_happened": f"Step {step_id} status: {from_status} → {to_status} ({via})",
+                "from_status": from_status,
+                "to_status": to_status,
+                "via": via,
+            },
+            "timestamp": self._now(),
+        })
 
 
     async def stop_step(self, task_id: str, step_id: str) -> None:
@@ -336,10 +355,21 @@ class StateMachine:
                 "timestamp": self._now(),
             }
             import json
-            await self.storage.save_artifact(
-                task_id, step_id, "intervention",
-                json.dumps(intervention, ensure_ascii=False), "json"
-            )
+            async with self.storage.intervention_lock(task_id, step_id):
+                _raw_iv = await self.storage.get_artifact(
+                    task_id, step_id, "intervention")
+                _iv_list: list = []
+                if _raw_iv and _raw_iv.get("content"):
+                    try:
+                        _data = json.loads(_raw_iv["content"])
+                        _iv_list = _data if isinstance(_data, list) else [_data]
+                    except (ValueError, TypeError):
+                        _iv_list = []
+                _iv_list.append(intervention)
+                await self.storage.save_artifact(
+                    task_id, step_id, "intervention",
+                    json.dumps(_iv_list, ensure_ascii=False), "json"
+                )
 
         await self.storage.append_event(task_id, {
             "event_type": "step_resumed",
@@ -522,17 +552,18 @@ class StateMachine:
             "timestamp": self._now(),
         }
 
-        existing = await self.storage.get_artifact(task_id, step_id, "intervention")
-        if existing:
-            interventions = json.loads(existing["content"])
-            if not isinstance(interventions, list):
-                interventions = [interventions]
-            interventions.append(intervention_data)
-            content = json.dumps(interventions, ensure_ascii=False)
-        else:
-            content = json.dumps([intervention_data], ensure_ascii=False)
+        async with self.storage.intervention_lock(task_id, step_id):
+            existing = await self.storage.get_artifact(task_id, step_id, "intervention")
+            if existing:
+                interventions = json.loads(existing["content"])
+                if not isinstance(interventions, list):
+                    interventions = [interventions]
+                interventions.append(intervention_data)
+                content = json.dumps(interventions, ensure_ascii=False)
+            else:
+                content = json.dumps([intervention_data], ensure_ascii=False)
 
-        await self.storage.save_artifact(task_id, step_id, "intervention", content, "json")
+            await self.storage.save_artifact(task_id, step_id, "intervention", content, "json")
 
         await self.storage.append_event(task_id, {
             "event_type": "step_intervention",
@@ -560,8 +591,15 @@ class StateMachine:
             raise ValueError(f"Step not found: {step_id}")
         cur_order = cur.get("sort_order", 0)
 
+        async def _emit_status_change(sid: str, frm: str, to: str) -> None:
+            await self._emit_status_change_event(
+                task_id, sid, frm, to, via="reset_flow_from_step")
+
+        _cur_status = cur.get("status", "")
         await self.storage.update_step_status(task_id, step_id, StepStatus.PENDING.value)
         await self._notify_task(task_id, step_id=step_id, status=StepStatus.PENDING.value)
+        if _cur_status != StepStatus.PENDING.value:
+            await _emit_status_change(step_id, _cur_status, StepStatus.PENDING.value)
         await self.storage.delete_artifacts(task_id, step_id, "summary")
         await self.storage.delete_artifacts(task_id, step_id, "last_prompt_tokens")
         await self.storage.save_artifact(task_id, step_id, "intervention", "[]", "json")
@@ -574,8 +612,11 @@ class StateMachine:
                 continue
             await self.storage.clear_step_messages(task_id, sid)
             await self.storage.delete_artifacts(task_id, sid)
+            _s_status = s.get("status", "")
             await self.storage.update_step_status(task_id, sid, StepStatus.PENDING.value)
             await self._notify_task(task_id, step_id=sid, status=StepStatus.PENDING.value)
+            if _s_status != StepStatus.PENDING.value:
+                await _emit_status_change(sid, _s_status, StepStatus.PENDING.value)
 
         hidden_rows = [s for s in steps if is_hidden_step(s)]
         monitor_rows = [s for s in hidden_rows
@@ -619,6 +660,8 @@ class StateMachine:
                 pass
         for s in hidden_rows:
             sid = s["step_id"]
+            if sid == "superagent":
+                continue
             if sid in preserve_steps:
                 await self.storage.update_step_status(task_id, sid, StepStatus.PENDING.value)
                 await self._notify_task(task_id, step_id=sid, status=StepStatus.PENDING.value)
@@ -669,6 +712,16 @@ class StateMachine:
             raise ValueError(f"Task not found: {task_id}")
 
         steps = task.get("steps", [])
+
+        steps = [s for s in steps if not is_virtual_step(s.get("step_id", ""))]
+
+        if task.get("mode") == "single":
+            steps = [s for s in steps if s.get("step_id") == "chat"]
+
+        if task.get("mode") == "superagent":
+            steps = [s for s in steps if s.get("step_id") != "superagent"]
+            steps = [s for s in steps
+                     if s.get("step_id") not in ("review", "report")]
 
         active_steps = [s for s in steps
                         if s["status"] == StepStatus.ACTIVE.value]

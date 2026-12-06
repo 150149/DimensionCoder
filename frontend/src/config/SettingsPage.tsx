@@ -1,7 +1,7 @@
-import {useCallback, useEffect, useState} from 'react'
+import {useCallback, useEffect, useRef, useState} from 'react'
 import {api} from '../api/client'
-import type {ConfigSave, ConfigView, DailyTokenUsage, McpServerConfig} from '../api/types'
-import ErrorToast from '../components/ErrorToast'
+import type {ConfigSave, ConfigView, DailyTokenUsage, LlmModelsResult, LlmTestGroupResult, McpServerConfig} from '../api/types'
+import ToastShell from '../components/motion/ToastShell'
 import {DailyTokenChart} from '../components/DailyTokenChart'
 
 const TOKEN_RANGES = [7, 30, 90]
@@ -43,11 +43,92 @@ export default function SettingsPage() {
     const [mcpEditing, setMcpEditing] = useState<McpServerConfig | null>(null)
     const [mcpEditingIdx, setMcpEditingIdx] = useState(-1)
     const [mcpTestResult, setMcpTestResult] = useState<{ ok: boolean; text: string } | null>(null)
+    const [testLlmResult, setTestLlmResult] = useState<{ ok: boolean; lines: string[] } | null>(null)
     const [toast, setToast] = useState<{ message: string; variant: 'error' | 'success' } | null>(null)
     const [tokens, setTokens] = useState<DailyTokenUsage | null>(null)
     const [tokenDays, setTokenDays] = useState(30)
     const [tokenError, setTokenError] = useState('')
     const [busy, setBusy] = useState(false)
+
+    type ModelGroup = 'light' | 'light2' | 'power'
+    const [modelOptions, setModelOptions] = useState<Record<ModelGroup, string[]>>(
+        {light: [], light2: [], power: []})
+    const [modelFetchErr, setModelFetchErr] = useState<Record<ModelGroup, string>>(
+        {light: '', light2: '', power: ''})
+    const [openKey, setOpenKey] = useState<ModelGroup | null>(null)
+    const [ddFilter, setDdFilter] = useState(false)
+    const ddRefs = useRef<Partial<Record<ModelGroup, HTMLDivElement | null>>>({})
+
+    useEffect(() => {
+        if (!openKey) return
+        const onDown = (e: MouseEvent) => {
+            const el = ddRefs.current[openKey]
+            if (el && e.target instanceof Node && !el.contains(e.target)) setOpenKey(null)
+        }
+        document.addEventListener('mousedown', onDown)
+        return () => document.removeEventListener('mousedown', onDown)
+    }, [openKey])
+
+    const loadModels = useCallback(async (group: ModelGroup, baseUrl: string,
+                                          apiKey: string, hasSavedKey: boolean,
+                                          alive: { current: boolean }) => {
+        if (!baseUrl.trim() || (!apiKey.trim() && !hasSavedKey)) {
+            if (alive.current) {
+                setModelOptions((m) => ({...m, [group]: []}))
+                setModelFetchErr((e) => ({...e, [group]: ''}))
+            }
+            return
+        }
+        try {
+            const r: LlmModelsResult = await api.fetchLlmModels({
+                group, baseUrl: baseUrl.trim(),
+                apiKey: apiKey.trim(),
+            })
+            if (!alive.current) return
+            if (r.ok && r.models?.length) {
+                setModelOptions((m) => ({...m, [group]: r.models ?? []}))
+                setModelFetchErr((e) => ({...e, [group]: ''}))
+            } else {
+                setModelOptions((m) => ({...m, [group]: []}))
+                setModelFetchErr((e) => ({...e, [group]: r.ok ? '' : (r.error ?? '获取失败')}))
+            }
+        } catch (err) {
+            if (!alive.current) return
+            setModelOptions((m) => ({...m, [group]: []}))
+            setModelFetchErr((e) => ({...e, [group]: err instanceof Error ? err.message : '获取失败'}))
+        }
+    }, [])
+
+    useEffect(() => {
+        const alive = {current: true}
+        const t = setTimeout(() => {
+            void loadModels('light', lightBaseUrl, lightApiKey, hasLightApiKey, alive)
+        }, 600)
+        return () => {
+            alive.current = false;
+            clearTimeout(t)
+        }
+    }, [loadModels, lightBaseUrl, lightApiKey, hasLightApiKey])
+    useEffect(() => {
+        const alive = {current: true}
+        const t = setTimeout(() => {
+            void loadModels('light2', lightBaseUrl2, lightApiKey2, hasLightApiKey2, alive)
+        }, 600)
+        return () => {
+            alive.current = false;
+            clearTimeout(t)
+        }
+    }, [loadModels, lightBaseUrl2, lightApiKey2, hasLightApiKey2])
+    useEffect(() => {
+        const alive = {current: true}
+        const t = setTimeout(() => {
+            void loadModels('power', powerBaseUrl, powerApiKey, hasPowerApiKey, alive)
+        }, 600)
+        return () => {
+            alive.current = false;
+            clearTimeout(t)
+        }
+    }, [loadModels, powerBaseUrl, powerApiKey, hasPowerApiKey])
 
     useEffect(() => {
         let alive = true
@@ -190,11 +271,35 @@ export default function SettingsPage() {
 
     const handleTest = useCallback(async () => {
         setBusy(true)
+        setTestLlmResult(null)
         try {
-            const r = await api.testLlm()
-            if (r.ok) {
+            const groups: { key: 'light' | 'power' | 'light2'; name: string; baseUrl: string; model: string; apiKey: string }[] = [
+                {key: 'light', name: 'light', baseUrl: lightBaseUrl, model: lightModel, apiKey: lightApiKey},
+                {key: 'power', name: 'power', baseUrl: powerBaseUrl, model: powerModel, apiKey: powerApiKey},
+            ]
+            if (lightBaseUrl2.trim() && lightModel2.trim()) {
+                groups.push({
+                    key: 'light2', name: 'light(备用)', baseUrl: lightBaseUrl2,
+                    model: lightModel2, apiKey: lightApiKey2
+                })
+            }
+            const r = await api.testLlm({groups})
+            const summarize = (g: LlmTestGroupResult) =>
+                `${g.ok ? '✓' : '✗'} ${g.name}（${g.model || '未配置'}）${g.ok ? '' : `：${g.error ?? '失败'}`}`
+            if (r.results && r.results.length > 0) {
+                const okCount = r.results.filter((g) => g.ok).length
+                setTestLlmResult({ok: r.ok, lines: r.results.map(summarize)})
+                setToast({
+                    message: r.ok
+                        ? `连接成功（${okCount}/${r.results.length} 组）`
+                        : `连接失败（${okCount}/${r.results.length} 组成功，详见下方）`,
+                    variant: r.ok ? 'success' : 'error',
+                })
+            } else if (r.ok) {
+                setTestLlmResult({ok: true, lines: [`✓ ${r.model ?? '模型'}`]})
                 setToast({message: `连接成功（${r.model ?? '模型'}）`, variant: 'success'})
             } else {
+                setTestLlmResult({ok: false, lines: [`✗ ${r.error ?? '未知错误'}`]})
                 setToast({message: `连接失败：${r.error ?? '未知错误'}`, variant: 'error'})
             }
         } catch (err) {
@@ -202,7 +307,7 @@ export default function SettingsPage() {
         } finally {
             setBusy(false)
         }
-    }, [])
+    }, [lightBaseUrl, lightModel, lightApiKey, powerBaseUrl, powerModel, powerApiKey, lightBaseUrl2, lightModel2, lightApiKey2])
 
 
     const mcpFormError = (item: McpServerConfig): string => {
@@ -254,26 +359,76 @@ export default function SettingsPage() {
     const renderEndpoint = (url: string, model: string, key: string, hasKey: boolean,
                             setUrl: (v: string) => void, setModel: (v: string) => void,
                             setKey: (v: string) => void,
-                            modelLabel: string, modelPh: string, urlPh: string) => (
-        <>
-            <div className="field-row">
-                <div className="field-label">Base URL</div>
-                <input className="text-input" value={url} onChange={(e) => setUrl(e.target.value)}
-                       placeholder={urlPh}/>
-            </div>
-            <div className="field-row">
-                <div className="field-label">{modelLabel}</div>
-                <input className="text-input" value={model} onChange={(e) => setModel(e.target.value)}
-                       placeholder={modelPh}/>
-            </div>
-            <div className="field-row">
-                <div className="field-label">API Key {hasKey ? '（已配置）' : '（未配置）'}</div>
-                <input className="text-input" type="password" value={key}
-                       onChange={(e) => setKey(e.target.value)}
-                       placeholder="留空则保持原 Key" autoComplete="off"/>
-            </div>
-        </>
-    )
+                            modelLabel: string, modelPh: string, urlPh: string,
+                            groupKey: ModelGroup, models: string[], fetchErr: string) => {
+        const q = model.trim().toLowerCase()
+        const shown = ddFilter && q
+            ? models.filter((m) => m.toLowerCase().includes(q))
+            : models
+        return (
+            <>
+                <div className="field-row">
+                    <div className="field-label">Base URL</div>
+                    <input className="text-input" value={url} onChange={(e) => setUrl(e.target.value)}
+                           placeholder={urlPh}/>
+                </div>
+                <div className="field-row">
+                    <div className="field-label">{modelLabel}</div>
+                    <div className="model-select" ref={(el) => {
+                        ddRefs.current[groupKey] = el
+                    }}>
+                        <input value={model}
+                               onChange={(e) => setModel(e.target.value)}
+                               onFocus={() => {
+                                   setOpenKey(groupKey);
+                                   setDdFilter(true)
+                               }}
+                               placeholder={modelPh} autoComplete="off"/>
+                        <button type="button" className="model-select-caret"
+                                onClick={() => {
+                                    if (openKey === groupKey && !ddFilter) setOpenKey(null)
+                                    else {
+                                        setOpenKey(groupKey);
+                                        setDdFilter(false)
+                                    }
+                                }}
+                                aria-label="展开模型候选列表（全量）"
+                                title="展开模型候选列表（全量）">▾
+                        </button>
+                        {openKey === groupKey && (
+                            <div className="model-select-list">
+                                {shown.length === 0 && (
+                                    <div className="model-select-empty">
+                                        {models.length === 0
+                                            ? '暂无候选（可手动输入模型名）'
+                                            : '无匹配候选（当前输入过滤）；点 ▾ 查看全量或继续手动输入'}
+                                    </div>
+                                )}
+                                {shown.map((m) => (
+                                    <button type="button" key={m} className="model-select-item"
+                                            onClick={() => {
+                                                setModel(m);
+                                                setOpenKey(null)
+                                            }}>
+                                        {m}
+                                    </button>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+                </div>
+                {fetchErr && (
+                    <div className="settings-hint">模型列表获取失败：{fetchErr}（可直接输入模型名）</div>
+                )}
+                <div className="field-row">
+                    <div className="field-label">API Key {hasKey ? '（已配置）' : '（未配置）'}</div>
+                    <input className="text-input" type="password" value={key}
+                           onChange={(e) => setKey(e.target.value)}
+                           placeholder="留空则保持原 Key" autoComplete="off"/>
+                </div>
+            </>
+        )
+    }
 
     const renderPrices = (inP: string, cachedP: string, outP: string,
                           setIn: (v: string) => void, setCached: (v: string) => void,
@@ -315,7 +470,8 @@ export default function SettingsPage() {
                         <div className="settings-card-title">Light（轻量模型）{routeBadge}</div>
                         {renderEndpoint(lightBaseUrl, lightModel, lightApiKey, hasLightApiKey,
                             setLightBaseUrl, setLightModel, setLightApiKey,
-                            'Light Model', 'gpt-4o-mini', 'https://api.openai.com/v1')}
+                            'Light Model', 'gpt-4o-mini', 'https://api.openai.com/v1',
+                            'light', modelOptions.light, modelFetchErr.light)}
                         {renderPrices(lightInputPrice, lightCachedPrice, lightOutputPrice,
                             setLightInputPrice, setLightCachedPrice, setLightOutputPrice)}
                         <div className="subgroup">
@@ -326,14 +482,16 @@ export default function SettingsPage() {
                             </div>
                             {renderEndpoint(lightBaseUrl2, lightModel2, lightApiKey2, hasLightApiKey2,
                                 setLightBaseUrl2, setLightModel2, setLightApiKey2,
-                                '备用 Model', '如 glm-4.5-air', 'https://备用网关/v1')}
+                                '备用 Model', '如 glm-4.5-air', 'https://备用网关/v1',
+                                'light2', modelOptions.light2, modelFetchErr.light2)}
                         </div>
                     </section>
                     <section className="settings-card">
                         <div className="settings-card-title">Power（强力模型）</div>
                         {renderEndpoint(powerBaseUrl, powerModel, powerApiKey, hasPowerApiKey,
                             setPowerBaseUrl, setPowerModel, setPowerApiKey,
-                            'Power Model', 'gpt-4o', 'https://api.openai.com/v1')}
+                            'Power Model', 'gpt-4o', 'https://api.openai.com/v1',
+                            'power', modelOptions.power, modelFetchErr.power)}
                         {renderPrices(powerInputPrice, powerCachedPrice, powerOutputPrice,
                             setPowerInputPrice, setPowerCachedPrice, setPowerOutputPrice)}
                     </section>
@@ -382,8 +540,8 @@ export default function SettingsPage() {
                         )}
                         {!tokenError && tokens && <DailyTokenChart items={tokens.items}/>}
                         <div className="settings-hint">
-                            统计口径：按步骤最后一条活动的日期归日（跨日长步骤的全部累计量记在最后一天、
-                            步骤重跑会归到新最后一天），是活动归属而非逐日账单；全部任务与审查/收尾步骤均计入。
+                            统计口径：账本逐日记账——每轮消耗按记账时刻落到当天，跨日长步骤自然分摊；
+                            删步骤、重跑都不会让历史用量消失（数据源 token_ledger，append-only）。
                         </div>
                     </section>
                     <section className="settings-card wide">
@@ -518,9 +676,17 @@ export default function SettingsPage() {
                             测试连接
                         </button>
                     </div>
+                    {testLlmResult && (
+                        <div style={{
+                            whiteSpace: 'pre-line', color: testLlmResult.ok ? 'var(--green)' : 'var(--red)',
+                            fontSize: 13, margin: '0 4px 8px'
+                        }}>
+                            {testLlmResult.lines.join('\n')}
+                        </div>
+                    )}
                 </div>
             )}
-            {toast && <ErrorToast message={toast.message} variant={toast.variant} onClose={() => setToast(null)}/>}
+            <ToastShell message={toast?.message ?? ''} variant={toast?.variant ?? 'error'} onClose={() => setToast(null)} duration={3000}/>
         </div>
     )
 }

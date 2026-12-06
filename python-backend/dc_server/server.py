@@ -21,7 +21,9 @@ mimetypes.add_type("text/html", ".html")
 
 from . import config
 from . import observability
-from .rest_api import rest_app, _recover_stale_tasks, _auto_resume_tasks, _graceful_shutdown, _get_storage
+from .rest_api import (rest_app, _recover_stale_tasks, _auto_resume_tasks,
+                       _graceful_shutdown, _get_storage,
+                       _normalize_single_mode_tasks)
 from .tls import ensure_cert
 
 logger = logging.getLogger(__name__)
@@ -197,6 +199,10 @@ async def _run_server() -> None:
     except Exception:
         logger.exception("可观测性/chunk 保留期任务启动失败（不影响启动）")
 
+    try:
+        await _normalize_single_mode_tasks()
+    except Exception:
+        logger.exception("single 模式历史修复 _normalize_single_mode_tasks 失败（不影响启动）")
     try:
         recovered = await _recover_stale_tasks()
         if recovered:

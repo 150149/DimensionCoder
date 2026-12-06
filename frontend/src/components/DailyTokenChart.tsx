@@ -26,6 +26,11 @@ export const DailyTokenChart = memo(function DailyTokenChart({items}: DailyToken
     const max = Math.max(...items.map((i) => i.total), 1)
     const peak = items.reduce((a, b) => (b.total > a.total ? b : a), items[0])
     const avg = Math.round(totalSum / items.length)
+    const inputSum = items.reduce((s, i) => s + Math.max(0, i.prompt - i.cached), 0)
+    const cachedSum = items.reduce((s, i) => s + i.cached, 0)
+    const outputSum = items.reduce((s, i) => s + i.completion, 0)
+    const promptSum = items.reduce((s, i) => s + i.prompt, 0)
+    const cachePct = promptSum > 0 ? (cachedSum / promptSum) * 100 : 0
     const axisIdx = [...new Set([0, Math.floor((items.length - 1) / 2), items.length - 1])]
 
     return (
@@ -34,6 +39,12 @@ export const DailyTokenChart = memo(function DailyTokenChart({items}: DailyToken
                 近 {items.length} 天合计 <b className="dtc-strong">{fmt(totalSum)}</b>
                 {' '}· 日均 <b className="dtc-strong">{fmt(avg)}</b>
                 {' '}· 峰值 <b className="dtc-strong">{cnDate(peak.date)}</b> {fmt(peak.total)}
+            </div>
+            <div className="dtc-fields" data-testid="dtc-fields">
+                <span>输入 <b className="dtc-strong">{fmt(inputSum)}</b></span>
+                <span>缓存输入 <b className="dtc-strong">{fmt(cachedSum)}</b></span>
+                <span>输出 <b className="dtc-strong">{fmt(outputSum)}</b></span>
+                <span>缓存百分比 <b className="dtc-strong">{cachePct.toFixed(1)}%</b></span>
             </div>
             <div className="dtc-legend" data-testid="dtc-legend">
                 <span className="dtc-legend-item"><i className="dtc-swatch dtc-swatch-input"/>未缓存输入</span>

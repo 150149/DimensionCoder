@@ -113,7 +113,7 @@ export function useChatWindow({
   const jumpToBottom = useCallback(() => {
     const el = scrollRef.current
     if (!el) return
-    el.scrollTop = el.scrollHeight
+    el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
     showJumpRef.current = false
     setShowJump(false)
   }, [scrollRef])

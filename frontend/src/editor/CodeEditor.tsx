@@ -4,7 +4,8 @@ import Editor from '@monaco-editor/react'
 import type {editor as MonacoEditor} from 'monaco-editor'
 import {api, ApiError} from '../api/client'
 import type {FsFile} from '../api/types'
-import ErrorToast from '../components/ErrorToast'
+import ToastShell from '../components/motion/ToastShell'
+import ModalShell from '../components/motion/ModalShell'
 import {Icon} from '../components/icons'
 import {monaco} from './monacoSetup'
 
@@ -262,24 +263,20 @@ export default function CodeEditor({
               />
           )}
         </div>
-        {conflict && (
-            <div className="modal-overlay show" onClick={() => setConflict(false)}>
-              <div className="modal" onClick={(e) => e.stopPropagation()}>
-                <h3>文件已被 AI/他人修改</h3>
-                <div className="field">
-                  <div className="field-label">服务器上的文件已被修改（保存冲突 409），请选择处理方式：</div>
-                </div>
-                <div className="modal-actions">
-                  <button onClick={handleCopyMine}>复制我的版本</button>
-                  <button className="primary" onClick={handleForceOverwrite}>
-                    强制覆盖
-                  </button>
-                  <button onClick={handleDiscard}>放弃修改</button>
-                </div>
-              </div>
-            </div>
-        )}
-        {toast && <ErrorToast message={toast.message} variant={toast.variant} onClose={() => setToast(null)}/>}
+        <ModalShell open={conflict} onRequestClose={() => setConflict(false)}>
+          <h3>文件已被 AI/他人修改</h3>
+          <div className="field">
+            <div className="field-label">服务器上的文件已被修改（保存冲突 409），请选择处理方式：</div>
+          </div>
+          <div className="modal-actions">
+            <button onClick={handleCopyMine}>复制我的版本</button>
+            <button className="primary" onClick={handleForceOverwrite}>
+              强制覆盖
+            </button>
+            <button onClick={handleDiscard}>放弃修改</button>
+          </div>
+        </ModalShell>
+        <ToastShell message={toast?.message ?? ''} variant={toast?.variant ?? 'error'} onClose={() => setToast(null)} duration={3000}/>
       </div>
   )
 }

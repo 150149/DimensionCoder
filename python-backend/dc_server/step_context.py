@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 STEP_TYPE_MODEL_TIER = {
     "executor": "light", "monitor": "light", "gate": "light",
     "code_review": "light", "report": "light", "researcher": "light",
-    "requirement": "light",
+    "requirement": "light", "superagent": "light",
     "plan": "power", "review": "power", "reverse": "power",
     "architect": "power", "plan_review": "power",
 }
@@ -506,15 +506,14 @@ class StepContext:
                 f"  （.dc_tmp/{task_id}/{step_id}/artifacts/xxx.md）——系统特判解析到服务端\n"
                 f"  工作区 {PROJECT_ROOT}/.dc_tmp/，与本任务工作区无关；目录自动创建，无需手动建\n"
                 f"- dcflow_run_code 的子进程工作目录（cwd）就是本任务工作区，解释器与后端同一个；"
-                f"引用 .dc_tmp 下文件需用完整路径（从盘符开始）\n"
-                f"  {PROJECT_ROOT}/.dc_tmp/{task_id}/{step_id}/...（或先 cd 到该目录）\n\n"
+                f".dc_tmp 相对路径在 run_code 里同样可用（系统自动解析到服务端工作区）\n\n"
             )
         if prev_summaries:
             step_context += (
                 f"## 前序步骤产出摘要\n"
                 f"{chr(10).join(prev_summaries)}\n\n"
             )
-        if step.get("type") == "plan":
+        if step.get("type") in ("plan", "plan_review"):
             plan_lines: list[str] = []
             for s in task.get("steps", []):
                 if (s.get("type") != "plan" or s.get("status") != "completed"
@@ -528,10 +527,15 @@ class StepContext:
                 plan_lines.append(
                     f"- {s['step_id']}「{s.get('title', '')}」summary:\n"
                     f"{ps_text}\n"
-                    f"  方案文档目录: .dc_tmp/{task_id}/{s['step_id']}/artifacts/（read_file 读原文盘点）")
+                    f"  方案文档目录: .dc_tmp/{task_id}/{s['step_id']}/artifacts/（read_file 读原文核对）")
             if plan_lines:
+                role_hint = ("承接检查必读：其中未完成/未验证的项必须被本次方案承接"
+                             "（纳入改动点或写明放弃理由）" if step.get("type") == "plan"
+                             else "承接审查必读：逐项核对其中的未完成/未验证项是否"
+                                  "被本次方案承接（判据②）")
                 step_context += (
-                    f"## 历史计划索引（此前全部方案步骤的结论与文档位置，盘点必读）\n"
+                    f"## 历史计划索引（此前全部方案步骤的结论与文档位置）\n"
+                    f"（{role_hint}）\n"
                     f"{chr(10).join(plan_lines)}\n\n"
                 )
             pend_lines: list[str] = []
@@ -545,9 +549,39 @@ class StepContext:
                 pend_lines.append(line)
             if pend_lines:
                 step_context += (
-                    f"## 待执行/中断步骤（后续已排计划，盘点时对照是否仍适用）\n"
+                    f"## 待执行/中断步骤（后续已排计划，对照本次方案是否仍适用）\n"
                     f"{chr(10).join(pend_lines)}\n\n"
                 )
+        if step.get("type") == "plan_review":
+            try:
+                _reg_raw = await self.storage.get_artifact(
+                    task_id, "_flow", "planned_routes")
+                _reg = (json.loads(_reg_raw["content"])
+                        if _reg_raw and _reg_raw.get("content") else None)
+            except Exception:  # noqa: BLE001
+                _reg = None
+            if isinstance(_reg, dict) and _reg.get("plan_step") and _reg.get("files"):
+                _art_dir = os.path.join(
+                    get_step_temp_dir(task_id, str(_reg["plan_step"])), "artifacts")
+                _route_blocks: list[str] = []
+                for _fname in _reg["files"]:
+                    _fpath = os.path.join(_art_dir, os.path.basename(str(_fname)))
+                    if not os.path.isfile(_fpath):
+                        continue
+                    try:
+                        with open(_fpath, "r", encoding="utf-8",
+                                  errors="replace") as _f:
+                            _route_blocks.append(
+                                f"### {os.path.basename(_fpath)}\n"
+                                + _f.read())
+                    except OSError:
+                        continue
+                if _route_blocks:
+                    step_context += (
+                        "## 待审路线文件（planner 产出的结构化执行路线，"
+                        "语义判据⑧对照审查）\n"
+                        + "\n\n".join(_route_blocks) + "\n\n"
+                    )
         gate_decisions: list[str] = []
         try:
             events = await self.storage.get_events(task_id)

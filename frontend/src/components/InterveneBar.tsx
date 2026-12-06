@@ -1,4 +1,5 @@
 import {useState} from 'react'
+import Collapse from './motion/Collapse'
 import {Icon} from './icons'
 
 interface InterveneBarProps {
@@ -12,6 +13,8 @@ interface InterveneBarProps {
     busy?: boolean
     autoScroll?: boolean
     onToggleAutoScroll?: () => void
+    retryEnabled?: boolean
+    onRetry?: () => void
 }
 
 export default function InterveneBar({
@@ -25,10 +28,13 @@ export default function InterveneBar({
                                          busy = false,
                                          autoScroll,
                                          onToggleAutoScroll,
+                                         retryEnabled,
+                                         onRetry,
                                      }: InterveneBarProps) {
     const [text, setText] = useState('')
     const hasText = text.trim().length > 0
     const isRunning = running ?? busy
+    const canRetry = !!retryEnabled && !!onRetry && !hasText && !isRunning
 
     const submitSend = () => {
         const t = text.trim()
@@ -58,18 +64,16 @@ export default function InterveneBar({
 
     return (
         <div className="intervene-bar">
-            {isRunning && hasText && (
-                <div className="pending-msg">
-                    <span className="pending-text">待发送：{text.trim().slice(0, 40)}{text.trim().length > 40 ? '…' : ''}</span>
-                    <button className="queue-btn" onClick={submitSend} title="排队发送（当前输出结束后注入）">
-                        <Icon name="send" size={12} gap={0}/>
-                        排队
-                    </button>
-                    <button className="pending-clear" onClick={() => setText('')} title="取消待发送">
-                        <Icon name="close" size={12} gap={0}/>
-                    </button>
-                </div>
-            )}
+            <Collapse open={isRunning && hasText} className="pending-msg">
+                <span className="pending-text">待发送：{text.trim().slice(0, 40)}{text.trim().length > 40 ? '…' : ''}</span>
+                <button className="queue-btn" onClick={submitSend} title="排队发送（当前输出结束后注入）">
+                    <Icon name="send" size={12} gap={0}/>
+                    排队
+                </button>
+                <button className="pending-clear" onClick={() => setText('')} title="取消待发送">
+                    <Icon name="close" size={12} gap={0}/>
+                </button>
+            </Collapse>
             <div className="intervene-row">
         <textarea
             value={text}
@@ -116,7 +120,15 @@ export default function InterveneBar({
                         </button>
                     )}
                     {primary === 'send' && (
-                        <button className="send-btn" onClick={submitSend} disabled={!hasText || busy} title={primaryTitle}>
+                        <button className="send-btn"
+                                onClick={() => {
+                                    if (hasText) submitSend()
+                                    else if (canRetry) onRetry?.()
+                                }}
+                                disabled={!(hasText || canRetry) || busy}
+                                title={canRetry
+                                    ? '重试：上一轮未给出最终回复，点击重新调用 AI'
+                                    : primaryTitle}>
                             <Icon name="send" size={14} gap={0}/>
                         </button>
                     )}

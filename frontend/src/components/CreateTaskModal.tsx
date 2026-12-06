@@ -1,6 +1,7 @@
 import {useEffect, useState} from 'react'
 import {api} from '../api/client'
 import {Icon} from './icons'
+import ModalShell from './motion/ModalShell'
 
 const HISTORY_KEY = 'dc_custom_workspaces'
 const HISTORY_MAX = 10
@@ -36,13 +37,13 @@ function parentOf(p: string): string {
 
 interface CreateTaskModalProps {
   open: boolean
-  onConfirm: (workspaceDir?: string, taskMode?: 'flow' | 'single') => void
+  onConfirm: (workspaceDir?: string, taskMode?: 'flow' | 'superagent' | 'single') => void
   onCancel: () => void
 }
 
 export default function CreateTaskModal({open, onConfirm, onCancel}: CreateTaskModalProps) {
   const [mode, setMode] = useState<'auto' | 'custom'>('auto')
-  const [taskMode, setTaskMode] = useState<'flow' | 'single'>('flow')
+  const [taskMode, setTaskMode] = useState<'flow' | 'superagent' | 'single'>('flow')
   const [path, setPath] = useState('')
   const [history, setHistory] = useState<string[]>([])
   const [browsing, setBrowsing] = useState(false)
@@ -86,8 +87,6 @@ export default function CreateTaskModal({open, onConfirm, onCancel}: CreateTaskM
     onConfirm(mode === 'custom' && trimmed ? trimmed : undefined, taskMode)
   }
 
-  if (!open) return null
-
   const segs: { label: string; to: string }[] = []
   if (browsePath) {
     const parts = norm(browsePath).replace(/\/+$/, '').split('/').filter(Boolean)
@@ -100,30 +99,28 @@ export default function CreateTaskModal({open, onConfirm, onCancel}: CreateTaskM
 
   const dirs = entries.filter((e) => e.type === 'dir')
 
-  if (browsing) {
-    return (
-        <div className="modal-overlay show" onClick={onCancel}>
-          <div className="modal modal-browse" onClick={(e) => e.stopPropagation()}>
-            <h3>
-              <button className="btn btn-icon" type="button" title="返回"
-                      onClick={() => setBrowsing(false)}>
-                <Icon name="arrowLeft" size={13} gap={0}/>
-              </button>
-              选择工作目录
-            </h3>
-            <div className="ws-crumb-bar">
-              <button className="btn btn-icon" type="button" title="上一级"
-                      disabled={!browsePath || busy}
-                      onClick={() => void loadBrowse(parentOf(browsePath))}>
-                <Icon name="arrowUp" size={13} gap={0}/>
-              </button>
-              <div className="ws-crumb">
-                <button className={`ws-crumb-seg${!browsePath ? ' current' : ''}`} type="button"
-                        onClick={() => void loadBrowse('')}>
-                  磁盘
-                </button>
-                {segs.map((s) => (
-                    <span key={s.to} className="ws-crumb-sep">
+  return browsing ? (
+      <ModalShell open={open} onRequestClose={onCancel} modalClassName="modal-browse">
+        <h3>
+          <button className="btn btn-icon" type="button" title="返回"
+                  onClick={() => setBrowsing(false)}>
+            <Icon name="arrowLeft" size={13} gap={0}/>
+          </button>
+          选择工作目录
+        </h3>
+        <div className="ws-crumb-bar">
+          <button className="btn btn-icon" type="button" title="上一级"
+                  disabled={!browsePath || busy}
+                  onClick={() => void loadBrowse(parentOf(browsePath))}>
+            <Icon name="arrowUp" size={13} gap={0}/>
+          </button>
+          <div className="ws-crumb">
+            <button className={`ws-crumb-seg${!browsePath ? ' current' : ''}`} type="button"
+                    onClick={() => void loadBrowse('')}>
+              磁盘
+            </button>
+            {segs.map((s) => (
+                <span key={s.to} className="ws-crumb-sep">
                       /
                       <button className={`ws-crumb-seg${s.to === browsePath ? ' current' : ''}`}
                               type="button" onClick={() => void loadBrowse(s.to)}>
@@ -157,52 +154,53 @@ export default function CreateTaskModal({open, onConfirm, onCancel}: CreateTaskM
                 选择此目录
               </button>
             </div>
+      </ModalShell>
+  ) : (
+      <ModalShell open={open} onRequestClose={onCancel} modalClassName="modal-create">
+        <h3>创建任务</h3>
+        <div className="field">
+          <div className="field-label">流程类型</div>
+          <div className="opt-cards opt-cards--modes" role="radiogroup" aria-label="流程类型">
+            <button type="button" role="radio" aria-checked={taskMode === 'single'}
+                    className={`opt-card${taskMode === 'single' ? ' selected' : ''}`}
+                    onClick={() => setTaskMode('single')}>
+              <span className="opt-card-title">单步骤对话</span>
+              <span className="opt-card-desc">直接对话干活，可随时升级</span>
+            </button>
+            <button type="button" role="radio" aria-checked={taskMode === 'superagent'}
+                    className={`opt-card${taskMode === 'superagent' ? ' selected' : ''}`}
+                    onClick={() => setTaskMode('superagent')}>
+              <span className="opt-card-title">SuperAgent</span>
+              <span className="opt-card-desc">常驻编排 agent，全程督导</span>
+            </button>
+            <button type="button" role="radio" aria-checked={taskMode === 'flow'}
+                    className={`opt-card${taskMode === 'flow' ? ' selected' : ''}`}
+                    onClick={() => setTaskMode('flow')}>
+              <span className="opt-card-title">多步骤流程</span>
+              <span className="opt-card-desc">AI 编排步骤执行，适合复杂任务</span>
+            </button>
           </div>
         </div>
-    )
-  }
-
-  return (
-      <div className="modal-overlay show" onClick={onCancel}>
-        <div className="modal" onClick={(e) => e.stopPropagation()}>
-          <h3>创建任务</h3>
-          <div className="field">
-            <div className="field-label">流程类型</div>
-            <div className="opt-cards" role="radiogroup" aria-label="流程类型">
-              <button type="button" role="radio" aria-checked={taskMode === 'flow'}
-                      className={`opt-card${taskMode === 'flow' ? ' selected' : ''}`}
-                      onClick={() => setTaskMode('flow')}>
-                <span className="opt-card-title">多步骤流程</span>
-                <span className="opt-card-desc">AI 编排步骤执行，适合复杂任务</span>
-              </button>
-              <button type="button" role="radio" aria-checked={taskMode === 'single'}
-                      className={`opt-card${taskMode === 'single' ? ' selected' : ''}`}
-                      onClick={() => setTaskMode('single')}>
-                <span className="opt-card-title">单步骤对话</span>
-                <span className="opt-card-desc">直接对话干活，可随时升级为流程</span>
-              </button>
-            </div>
+        <div className="field">
+          <div className="field-label">工作目录</div>
+          <div className="opt-cards" role="radiogroup" aria-label="工作目录">
+            <button type="button" role="radio" aria-checked={mode === 'auto'}
+                    className={`opt-card${mode === 'auto' ? ' selected' : ''}`}
+                    onClick={() => setMode('auto')}>
+              <span className="opt-card-title">自动分配</span>
+              <span className="opt-card-desc">系统创建 workspace/&lt;任务ID&gt;/ 目录</span>
+            </button>
+            <button type="button" role="radio" aria-checked={mode === 'custom'}
+                    className={`opt-card${mode === 'custom' ? ' selected' : ''}`}
+                    onClick={() => setMode('custom')}>
+              <span className="opt-card-title">自定义目录</span>
+              <span className="opt-card-desc">浏览或输入本机已有项目路径</span>
+            </button>
           </div>
-          <div className="field">
-            <div className="field-label">工作目录</div>
-            <div className="opt-cards" role="radiogroup" aria-label="工作目录">
-              <button type="button" role="radio" aria-checked={mode === 'auto'}
-                      className={`opt-card${mode === 'auto' ? ' selected' : ''}`}
-                      onClick={() => setMode('auto')}>
-                <span className="opt-card-title">自动分配</span>
-                <span className="opt-card-desc">系统创建 workspace/&lt;任务ID&gt;/ 目录</span>
-              </button>
-              <button type="button" role="radio" aria-checked={mode === 'custom'}
-                      className={`opt-card${mode === 'custom' ? ' selected' : ''}`}
-                      onClick={() => setMode('custom')}>
-                <span className="opt-card-title">自定义目录</span>
-                <span className="opt-card-desc">浏览或输入本机已有项目路径</span>
-              </button>
-            </div>
-            {mode === 'custom' && (
-                <>
-                  <div className="ws-path-row">
-                    <input className="text-input ws-path-input"
+          {mode === 'custom' && (
+              <>
+                <div className="ws-path-row">
+                  <input className="text-input ws-path-input"
                            placeholder="如 E:\code\my-project"
                            value={path}
                            onChange={(e) => setPath(e.target.value)}/>
@@ -226,18 +224,17 @@ export default function CreateTaskModal({open, onConfirm, onCancel}: CreateTaskM
                         ))}
                       </div>
                   )}
-                </>
-            )}
-          </div>
-          <div className="modal-actions">
-            <button type="button" onClick={onCancel}>取消</button>
-            <button className="primary" type="button"
-                    disabled={mode === 'custom' && !path.trim()}
-                    onClick={confirm}>
-              确认创建
-            </button>
-          </div>
+              </>
+          )}
         </div>
-      </div>
+        <div className="modal-actions">
+          <button type="button" onClick={onCancel}>取消</button>
+          <button className="primary" type="button"
+                  disabled={mode === 'custom' && !path.trim()}
+                  onClick={confirm}>
+            确认创建
+          </button>
+        </div>
+      </ModalShell>
   )
 }

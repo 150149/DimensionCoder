@@ -19,6 +19,7 @@ export function useConfirmedViews(allMsgs: StoreMsg[]): Message[] {
                     tool_call_id: m.entityId ?? (m.seq != null ? `seq-${m.seq}` : undefined),
                     input: m.input,
                     output: m.output,
+                    entity_id: m.entityId,
                 } as unknown as Message
                 cache.set(m, view)
                 return view

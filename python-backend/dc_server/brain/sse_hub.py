@@ -45,7 +45,7 @@ class SseHub:
             buf = list(self._buffer.get(task_id, ()))
             missed = [e for e in buf if e["seq"] > last_seq]
             for event in missed:
-                yield event
+                yield {**event, "replay": True}
             while True:
                 event = await queue.get()
                 yield event

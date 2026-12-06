@@ -48,15 +48,6 @@ class MonitorContext:
             ],
         }
 
-    async def apply_monitor_decision(self, task_id: str, decision: dict) -> str:
-        decision = self._validate_decision(decision)
-        action = decision.get("action", "no_change")
-
-        if action != "no_change":
-            await self._apply_decision(task_id, decision)
-
-        logger.info(f"Monitor decision applied: {action}")
-        return action
 
     async def get_final_review_context(self, task_id: str) -> dict:
         tmp_dir = tempfile.mkdtemp(prefix=f"dimensioncoding_monitor_final_{task_id}_")
@@ -189,57 +180,6 @@ class MonitorContext:
         ]
 
         return messages
-
-
-    def _validate_decision(self, decision: dict) -> dict:
-        valid_actions = {
-            "no_change", "skip_steps", "add_steps", "remove_steps",
-            "reorder_steps", "mark_complete",
-        }
-
-        action = decision.get("action", "no_change")
-        if action not in valid_actions:
-            logger.warning(f"Monitor invalid action: {action}, fallback to no_change")
-            decision["action"] = "no_change"
-
-        if "reasoning" not in decision:
-            decision["reasoning"] = "(no reasoning provided)"
-
-        return decision
-
-    async def _apply_decision(self, task_id: str, decision: dict) -> None:
-        action = decision.get("action")
-
-        if action == "skip_steps":
-            step_ids = decision.get("step_ids", [])
-            for sid in step_ids:
-                await self.storage.update_step_status(task_id, sid, StepStatus.SKIPPED.value)
-
-        elif action == "add_steps":
-            new_steps = decision.get("steps", [])
-            if new_steps:
-                await self.storage.add_steps(task_id, new_steps)
-
-        elif action == "remove_steps":
-            step_ids = decision.get("step_ids", [])
-            if step_ids:
-                await self.storage.remove_steps(task_id, step_ids)
-
-        elif action == "reorder_steps":
-            new_order = decision.get("order", [])
-            if new_order:
-                await self.storage.reorder_steps(task_id, new_order)
-
-        await self.storage.append_event(task_id, {
-            "event_type": "orchestration",
-            "actor": "ai",
-            "content": {
-                "what_happened": f"Monitor decision: {action}",
-                "action": action,
-                "reasoning": decision.get("reasoning", ""),
-                "details": {k: v for k, v in decision.items() if k not in ("action", "reasoning")},
-            },
-        })
 
 
     def _cleanup_tmp_dir(self, tmp_dir: str) -> None:

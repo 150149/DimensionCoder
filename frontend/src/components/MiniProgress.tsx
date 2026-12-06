@@ -1,10 +1,14 @@
 interface MiniProgressProps {
-    steps: { status: string; human_attention?: string; step_id?: string }[]
+    steps: {
+        status: string; human_attention?: string; step_id?: string
+        awaiting_answer?: boolean
+    }[]
     pausedPendingId?: string
 }
 
-function segStatus(status: string, humanAttention?: string, pausedPendingId?: string, stepId?: string): string {
-    if (status === 'active' && humanAttention === 'gate') return 'gate'
+function segStatus(status: string, humanAttention?: string, pausedPendingId?: string,
+                   stepId?: string, awaitingAnswer?: boolean): string {
+    if (status === 'active' && (humanAttention === 'gate' || awaitingAnswer)) return 'gate'
     if (status === 'completed') return 'done'
     if (status === 'active') return 'active'
     if (status === 'stopped') return 'stopped'
@@ -29,7 +33,8 @@ export default function MiniProgress({steps, pausedPendingId}: MiniProgressProps
             )}
             {renderSteps.map((s, i) => (
                 <div key={folded ? i + 1 : i}
-                     className={`mini-seg seg-${segStatus(s.status, s.human_attention, pausedPendingId, s.step_id)}`}/>
+                     className={`mini-seg seg-${segStatus(s.status, s.human_attention,
+                         pausedPendingId, s.step_id, s.awaiting_answer)}`}/>
             ))}
         </div>
     )

@@ -58,10 +58,14 @@ export default function App() {
   }, [])
 
   if (authLocked === null) {
-    return <div className="app-shell auth-loading" style={{display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '100vh'}}>检查登录状态…</div>
+    return <div className="app-shell auth-loading fade-in" style={{display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '100vh'}}>检查登录状态…</div>
   }
   if (authLocked) {
-    return <LoginPage onLoggedIn={() => setAuthLocked(false)}/>
+    return (
+        <div className="fade-in">
+          <LoginPage onLoggedIn={() => setAuthLocked(false)}/>
+        </div>
+    )
   }
 
   return (
@@ -75,15 +79,18 @@ export default function App() {
           >
             <Icon name="list" size={18}/>
           </button>
-          <Routes>
-            <Route path="/" element={<FlowOverviewRoute/>}/>
-            <Route path="/task/:taskId" element={<FlowOverviewRoute/>}/>
-            <Route path="/task/:taskId/step/:stepId" element={<StepDetailRoute/>}/>
-            <Route path="/task/:taskId/monitor/:stepId" element={<MonitorDetailRoute/>}/>
-            <Route path="/task/:taskId/chat" element={<ChatDetailRoute/>}/>
-            <Route path="/settings" element={<SettingsPage/>}/>
-            <Route path="*" element={<Navigate to="/" replace/>}/>
-          </Routes>
+          <div className="page-fade" key={location.pathname}>
+            <Routes>
+              <Route path="/" element={<FlowOverviewRoute/>}/>
+              <Route path="/task/:taskId" element={<FlowOverviewRoute/>}/>
+              <Route path="/task/:taskId/step/:stepId" element={<StepDetailRoute/>}/>
+              <Route path="/task/:taskId/monitor/:stepId" element={<MonitorDetailRoute/>}/>
+              <Route path="/task/:taskId/chat" element={<ChatDetailRoute/>}/>
+              <Route path="/task/:taskId/superagent" element={<ChatDetailRoute/>}/>
+              <Route path="/settings" element={<SettingsPage/>}/>
+              <Route path="*" element={<Navigate to="/" replace/>}/>
+            </Routes>
+          </div>
         </main>
       </div>
   )

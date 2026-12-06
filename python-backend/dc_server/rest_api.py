@@ -13,13 +13,15 @@ from datetime import datetime, timedelta
 from typing import Any, Optional
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Body
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sse_starlette.sse import EventSourceResponse
 from starlette.responses import Response
 
 from . import config
+from .catastrophic_rules import run_code_catastrophic_block
+from .run_code_redirect import build_bootstrap
 from .config import DB_PATH, PROJECT_ROOT, CORS_ORIGINS
 from .storage import create_storage, StorageAdapter
 from .state_machine.state_machine import StateMachine
@@ -154,7 +156,7 @@ async def create_task(payload: dict):
     title = payload.get("title", "")
     description = payload.get("description", "")
     mode = payload.get("mode") or "flow"
-    if mode not in ("flow", "single"):
+    if mode not in ("flow", "single", "superagent"):
         mode = "flow"
     if not title.strip() and description.strip():
         title = description.strip()[:20]
@@ -191,9 +193,32 @@ async def create_task(payload: dict):
         if description.strip():
             try:
                 await sm.handle_step_intervention(task_id, "chat", "send", description)
+                await _publish_user_message(task_id, "chat", description, None)
                 await _get_orchestrator().start_task(task_id)
             except Exception:
                 logger.exception(f"create_task: single 首句启动失败 task_id={task_id}")
+    elif mode == "superagent":
+        from .brain.orchestrator import SUPERAGENT_STEP_ID
+        try:
+            await _get_storage().update_task(task_id, {"auto_approve": 0})
+        except Exception:  # noqa: BLE001
+            logger.warning(f"create_task: superagent auto_approve 归一失败 task_id={task_id}")
+        await _get_storage().ensure_step(
+            task_id, SUPERAGENT_STEP_ID, "SuperAgent", "superagent")
+        if description.strip():
+            try:
+                await sm.handle_step_intervention(
+                    task_id, SUPERAGENT_STEP_ID, "send", description)
+                await _publish_user_message(
+                    task_id, SUPERAGENT_STEP_ID, description, None)
+                await _get_orchestrator().start_task(task_id)
+            except Exception:
+                logger.exception(f"create_task: superagent 首句启动失败 task_id={task_id}")
+        else:
+            try:
+                await _get_orchestrator().start_task(task_id)
+            except Exception:
+                logger.exception(f"create_task: superagent 启动失败 task_id={task_id}")
     else:
         try:
             orch = _get_orchestrator()
@@ -230,6 +255,7 @@ async def _auto_generate_title(task_id: str, description: str) -> None:
             f"任务描述：{desc[:200]}"
         )
         text = ""
+        _title_usage = {"prompt": 0, "cached": 0, "completion": 0}
         async for ev in client.stream_chat(
             [{"role": "system", "content": "你是任务标题生成器，只输出标题本身，不输出任何其他内容。"},
              {"role": "user", "content": prompt}],
@@ -238,6 +264,22 @@ async def _auto_generate_title(task_id: str, description: str) -> None:
         ):
             if ev["type"] == "text":
                 text += ev["text"]
+            elif ev["type"] == "usage":
+                _title_usage["prompt"] += ev.get("prompt") or 0
+                _title_usage["cached"] += ev.get("cached") or 0
+                _title_usage["completion"] += ev.get("completion") or 0
+        try:
+            if _title_usage["prompt"] <= 0:
+                from .brain.orchestrator import _count_tokens as _tk
+                _title_usage["prompt"] = _tk(
+                    [{"role": "user", "content": prompt}]) or 0
+            await _get_storage().add_step_tokens(
+                task_id, "_task", _title_usage["prompt"], _title_usage["cached"],
+                _title_usage["completion"], step_type="title",
+                model=getattr(client, "_model", None), tier="light",
+                source="title")
+        except Exception as _te:  # noqa: BLE001
+            logger.warning(f"[DC:REST] title token accounting failed {task_id}: {_te}")
         title = text.strip().strip('\"\'“”‘’。，,、：:；;\n\t')
         if not title or len(title) > 20:
             return
@@ -261,6 +303,20 @@ def _strip_step_heavy_fields(steps: list) -> list:
     return steps
 
 
+async def _mark_awaiting_answer(storage, tasks: list) -> None:
+    try:
+        awaiting = await storage.list_awaiting_answer_keys()
+    except Exception:  # noqa: BLE001
+        return
+    if not awaiting:
+        return
+    for t in tasks:
+        tid = t.get("id")
+        for s in t.get("steps") or []:
+            if (tid, s.get("step_id")) in awaiting:
+                s["awaiting_answer"] = True
+
+
 @rest_app.get("/api/tasks")
 async def get_project_overview():
     storage = _get_storage()
@@ -269,6 +325,18 @@ async def get_project_overview():
     for t in tasks:
         if t.get("steps"):
             _strip_step_heavy_fields(t["steps"])
+    for t in tasks:
+        if t.get("mode") == "superagent" and not t.get("steps"):
+            try:
+                _ov_full = await storage.get_task(t["id"], include_hidden=True)
+                _ov_sa = next((s for s in (_ov_full or {}).get("steps", [])
+                               if s.get("step_id") == "superagent"), None)
+                if _ov_sa:
+                    _strip_step_heavy_fields([_ov_sa])
+                    t["steps"] = [_ov_sa]
+            except Exception:
+                logger.exception(f"[DC:overview] superagent step inject failed {t['id']}")
+    await _mark_awaiting_answer(storage, tasks)
 
     status_count = {}
     for t in tasks:
@@ -304,6 +372,14 @@ async def _get_decision_pkg(storage, task_id: str, step_id: str) -> Optional[dic
 
 
 async def _get_pending_question(storage, task_id: str, step_id: str) -> Optional[dict]:
+    try:
+        _task = await storage.get_task(task_id, include_hidden=True)
+        _step = next((s for s in (_task or {}).get("steps", [])
+                      if s.get("step_id") == step_id), None)
+        if not _step or _step.get("status") != "active":
+            return None
+    except Exception:  # noqa: BLE001
+        return None
     try:
         raw = await storage.get_artifact(task_id, step_id, "question")
     except Exception:  # noqa: BLE001
@@ -382,6 +458,8 @@ async def get_task_detail(task_id: str):
 
     _strip_step_heavy_fields(steps)
 
+    await _mark_awaiting_answer(storage, [task])
+
     events = await storage.get_events(task_id, limit=10)
 
     return {
@@ -399,31 +477,60 @@ async def delete_task(task_id: str):
     if orch.is_running(task_id):
         await orch.abort(task_id)
         await orch.wait_stopped(task_id)
+    try:
+        await orch.abort_superagent(task_id)
+    except Exception:  # noqa: BLE001
+        pass
+    orch.cleanup_superagent(task_id)
+    orch._ask_user_answers.pop(task_id, None)
+    orch._ask_user_results.pop(task_id, None)
     storage = _get_storage()
     await storage.delete_task(task_id)
     return {"status": "deleted", "task_id": task_id}
 
 
 @rest_app.post("/api/task/{task_id}/switch-to-flow")
-async def switch_to_flow(task_id: str):
+async def switch_to_flow(task_id: str, payload: dict = None):
     orch = _get_orchestrator()
     storage = _get_storage()
+    sm = _get_state_machine()
+    from .brain.orchestrator import SUPERAGENT_STEP_ID, _SUPERAGENT_NOTIFIED_ARTIFACT
+
+    payload = payload or {}
+    target_mode = str(payload.get("target_mode") or "flow").strip()
+    if target_mode not in ("flow", "superagent"):
+        target_mode = "flow"
 
     task = await storage.get_task(task_id, include_hidden=True)
     if not task:
         raise HTTPException(status_code=404, detail=f"任务不存在: {task_id}")
-    if task.get("mode") != "single":
-        raise _state_error(ValueError("仅单步骤对话任务可切换为多步骤流程"))
+    cur_mode = task.get("mode")
+    if task.get("status") in ("completed", "abandoned"):
+        raise _state_error(ValueError("任务已结束，不能升级模式"))
+    if cur_mode == "single" and target_mode == "flow":
+        raise _state_error(ValueError("单步骤对话需先升级为 SuperAgent 模式"))
+    if cur_mode == "single" and target_mode == "superagent":
+        source_step, source_label = "chat", "单步骤对话"
+    elif cur_mode == "superagent" and target_mode == "flow":
+        source_step, source_label = SUPERAGENT_STEP_ID, "SuperAgent 编排与督导"
+    else:
+        raise _state_error(ValueError(
+            f"不支持的模式升级：{cur_mode} → {target_mode}"
+            "（升级链：单步骤对话 → SuperAgent → 多步骤流程）"))
 
+    if cur_mode == "superagent":
+        await orch.abort_superagent(task_id)
     if orch.is_running(task_id):
         await orch.abort(task_id)
         await orch.wait_stopped(task_id)
+    if cur_mode == "superagent":
+        orch.cleanup_superagent(task_id)
 
-    msgs = await storage.get_step_messages(task_id, "chat")
+    msgs = await storage.get_step_messages(task_id, source_step)
     parts: list[str] = [
-        f"以下是本任务此前的单步骤对话完整记录（用户与 AI 的一来一往，"
+        f"以下是本任务此前的{source_label}完整对话记录（用户与 AI 的一来一往，"
         f"共 {len(msgs)} 条）。请基于对话内容理解用户目标，编排后续流程。"
-        "此前产生的文件产物在任务工作目录与 .dc_tmp/<tid>/chat/artifacts/ 下，"
+        f"此前产生的文件产物在任务工作目录与 .dc_tmp/<tid>/{source_step}/artifacts/ 下，"
         "路径仍有效，可直接用 dcflow_read_file 读取。",
         "",
     ]
@@ -452,7 +559,7 @@ async def switch_to_flow(task_id: str):
             elif content:
                 parts.append(f"[AI]\n{content}")
     try:
-        raw_iv = await storage.get_artifact(task_id, "chat", "intervention")
+        raw_iv = await storage.get_artifact(task_id, source_step, "intervention")
         if raw_iv and raw_iv.get("content"):
             ivs = json.loads(raw_iv["content"])
             iv_list = ivs if isinstance(ivs, list) else [ivs]
@@ -465,24 +572,70 @@ async def switch_to_flow(task_id: str):
     await storage.save_artifact(task_id, "_flow", "chat_history",
                                 transcript, "text")
 
-    await storage.update_task(task_id, {"mode": "flow"})
-
-    await storage.remove_steps(task_id, ["chat"])
+    _upd = {"mode": target_mode}
+    if target_mode == "superagent":
+        _upd["auto_approve"] = 0
+    await storage.update_task(task_id, _upd)
+    
+    if target_mode == "superagent":
+        await storage.ensure_step(task_id, SUPERAGENT_STEP_ID, "SuperAgent", "superagent")
+        _mig = await storage._get_conn()
+        _mig.execute(
+            "UPDATE step_messages SET step_id = ? "
+            "WHERE task_id = ? AND step_id = 'chat'",
+            (SUPERAGENT_STEP_ID, task_id))
+        _mig.execute(
+            "UPDATE stream_chunks SET step_id = ? "
+            "WHERE task_id = ? AND step_id = 'chat'",
+            (SUPERAGENT_STEP_ID, task_id))
+        _max_rn = _mig.execute(
+            "SELECT COALESCE(MAX(round_num), -1) FROM step_messages "
+            "WHERE task_id = ? AND step_id = ?",
+            (task_id, SUPERAGENT_STEP_ID)).fetchone()[0]
+        if _max_rn is not None and _max_rn >= 0:
+            _mig.execute(
+                "UPDATE step_messages SET round_num = round_num - ? "
+                "WHERE task_id = ? AND step_id = ?",
+                (_max_rn + 1, task_id, SUPERAGENT_STEP_ID))
+        _mig.commit()
+        try:
+            raw_iv = await storage.get_artifact(task_id, source_step, "intervention")
+            if raw_iv and raw_iv.get("content"):
+                ivs = json.loads(raw_iv["content"])
+                iv_list = ivs if isinstance(ivs, list) else [ivs]
+                for iv in iv_list:
+                    if isinstance(iv, dict) and iv.get("message"):
+                        await sm.handle_step_intervention(
+                            task_id, SUPERAGENT_STEP_ID, "send", iv["message"])
+        except (ValueError, TypeError):
+            pass
+    
+    await storage.remove_steps(task_id, [source_step])
     conn = await storage._get_conn()
-    conn.execute("DELETE FROM stream_chunks WHERE task_id = ? AND step_id = 'chat'",
-                 (task_id,))
+    conn.execute("DELETE FROM stream_chunks WHERE task_id = ? AND step_id = ?",
+                 (task_id, source_step))
     conn.commit()
-    orch._prep_cache.pop(f"{task_id}:chat", None)
-
-    await orch._ensure_initial_orchestration(task_id)
+    orch._prep_cache.pop(f"{task_id}:{source_step}", None)
+    if source_step == SUPERAGENT_STEP_ID:
+        try:
+            await storage.delete_artifacts(task_id, "_flow",
+                                           _SUPERAGENT_NOTIFIED_ARTIFACT)
+        except Exception:  # noqa: BLE001
+            pass
+    
+    if target_mode == "superagent":
+        orch._prep_cache.pop(f"{task_id}:{SUPERAGENT_STEP_ID}", None)
+    else:
+        await orch._ensure_initial_orchestration(task_id)
     await orch.start_task(task_id)
 
     try:
         await orch._publish_task_updated(task_id)
     except Exception:  # noqa: BLE001
         pass
-    logger.info(f"[DC:REST] task {task_id} switched single → flow (in-place, same tid)")
-    return {"status": "ok", "task_id": task_id}
+    logger.info(f"[DC:REST] task {task_id} upgraded {cur_mode} → {target_mode} "
+                f"(in-place, same tid)")
+    return {"status": "ok", "task_id": task_id, "mode": target_mode}
 
 
 @rest_app.post("/api/task/{task_id}/pause")
@@ -530,6 +683,8 @@ async def set_auto_approve(task_id: str, payload: dict):
     task = await storage.get_task(task_id)
     if not task:
         raise HTTPException(404, detail="任务不存在")
+    if task.get("mode") == "superagent":
+        raise _state_error(ValueError("SuperAgent 模式无审批步骤，不支持自动审批"))
     enabled = 1 if payload.get("enabled") else 0
     await storage.update_task(task_id, {"auto_approve": enabled})
     try:
@@ -634,6 +789,468 @@ async def _check_gate_doc_exists(task_id: str, doc_path: str) -> str:
     return ""
 
 
+
+_PLAN_ROUTE_STEP_TYPES = {"executor", "code_review", "reverse", "researcher"}
+_PLAN_ROUTE_MAX_STEPS = 15
+_PLAN_ROUTE_ID_RE = re.compile(r"^x-\d+$")
+_MN_RE = re.compile(r"M-(\d+)")
+_AN_RE = re.compile(r"\bA-(\d+)\b")
+
+_AR_RE = re.compile(r"\bAR-(\d+)\b")
+_AR_DEV_NEG_RE = re.compile(r"(?:不存在|[无不未零没])\s*偏离")
+
+_POS_REF_RES = (
+    re.compile(r"第\s*\d+\s*行"),
+    re.compile(r"第\s*\d+\s*步"),
+    re.compile(r"见上表"),
+    re.compile(r"(?<![A-Za-z0-9_])L\d+"),
+)
+
+_PLAN_DOC_SECTION_KEYWORDS = ("现状", "方案列表", "方案对比", "验收")
+
+
+def _extract_an_ids(text: str) -> set:
+    return set(_AN_RE.findall(text or ""))
+
+
+def _extract_acceptance_ans(acceptance_text: str) -> set:
+    return _extract_an_ids(acceptance_text)
+
+
+def _extract_mn_ids(text: str) -> set:
+    return set(_MN_RE.findall(text or ""))
+
+
+def _validate_plan_route_steps(steps: Any, route_file: str) -> str:
+    if not isinstance(steps, list) or not steps:
+        return f"{route_file}: steps 必须是非空数组"
+    if len(steps) > _PLAN_ROUTE_MAX_STEPS:
+        return f"{route_file}: 步骤数 {len(steps)} 超上限 {_PLAN_ROUTE_MAX_STEPS}"
+    seen: set = set()
+    for i, st in enumerate(steps):
+        if not isinstance(st, dict):
+            return f"{route_file}: steps[{i}] 必须是对象"
+        sid = str(st.get("step_id") or "").strip()
+        if not _PLAN_ROUTE_ID_RE.match(sid):
+            return (f"{route_file}: steps[{i}].step_id 必须形如 x-1/x-2"
+                    f"（收到 {sid!r}）——路线步骤统一 x-N 前缀，与骨架步骤"
+                    "（requirement/plan/pr-1/gate）和 monitor 步骤（step-N）区分")
+        if sid in seen:
+            return f"{route_file}: step_id 重复 {sid}"
+        seen.add(sid)
+        if not str(st.get("title") or "").strip():
+            return f"{route_file}: steps[{i}] ({sid}) 缺 title"
+        if not str(st.get("description") or "").strip():
+            return (f"{route_file}: steps[{i}] ({sid}) 缺 description——必须写明"
+                    "本步负责的 M-n 子集 + 目标/产出/验收（执行者的主要指令载体）")
+        stype = str(st.get("type") or "executor")
+        if stype not in _PLAN_ROUTE_STEP_TYPES:
+            return (f"{route_file}: steps[{i}] ({sid}) type={stype} 不在路线白名单 "
+                    f"{sorted(_PLAN_ROUTE_STEP_TYPES)}（骨架/规划/审批类步骤不由路线生成）")
+        pw = st.get("parallel_with")
+        if pw is not None and not isinstance(pw, list):
+            return f"{route_file}: steps[{i}] ({sid}) parallel_with 必须是数组或 null"
+    for st in steps:
+        for p in (st.get("parallel_with") or []):
+            if p not in seen:
+                return (f"{route_file}: {st.get('step_id')} 的 parallel_with 引用了"
+                        f"不存在的 {p}（只能引用同一路线内的步骤 id）")
+    return ""
+
+
+async def _validate_plan_routes(task_row: dict, plan_step_id: str,
+                                route_files: list) -> tuple:
+    tid = str(task_row.get("task_id") or task_row.get("id") or "")
+    art_dir = os.path.join(get_step_temp_dir(tid, plan_step_id), "artifacts")
+    plan_doc_path = os.path.join(art_dir, "方案文档.md")
+    plan_text = ""
+    if os.path.isfile(plan_doc_path):
+        with open(plan_doc_path, "r", encoding="utf-8", errors="replace") as f:
+            plan_text = f.read()
+    routes = []
+    for rf in route_files:
+        fname = str(rf).strip()
+        if not fname or os.path.basename(fname) != fname:
+            return (f"route_files 只能是文件名（相对本步骤产物目录），不接受路径：{rf}", None)
+        full = os.path.join(art_dir, fname)
+        if not os.path.isfile(full):
+            return (f"路线文件不存在：{fname}——先用 dcflow_write_file 写入本步骤产物"
+                    f"目录 .dc_tmp/{tid}/{plan_step_id}/artifacts/ 再 step_done", None)
+        try:
+            with open(full, "r", encoding="utf-8", errors="replace") as f:
+                data = json.load(f)
+        except (ValueError, TypeError) as e:
+            return (f"{fname}: JSON 解析失败（{e}）——用 dcflow_write_file 重写该文件"
+                    "（顶层形如 {\"steps\": [...]}）", None)
+        if not isinstance(data, dict) or "steps" not in data:
+            return (f'{fname}: 顶层必须是对象，形如 {{"steps": [...]}}', None)
+        err = _validate_plan_route_steps(data["steps"], fname)
+        if err:
+            return (err, None)
+        prefix = fname.split("-路线")[0] if "-路线" in fname else ""
+        doc_cands = ([f"{prefix}-执行文档.md"] if prefix else []) + ["执行文档.md"]
+        doc_full = next((os.path.join(art_dir, d) for d in doc_cands
+                         if os.path.isfile(os.path.join(art_dir, d))), None)
+        if not doc_full:
+            return (f"{fname}: 找不到对应执行文档（期望 {doc_cands[0]}）——路线必须"
+                    "与执行文档按文件名前缀对应，否则 M-n 覆盖无从对照", None)
+        with open(doc_full, "r", encoding="utf-8", errors="replace") as f:
+            doc_text = f.read()
+        doc_mns = _extract_mn_ids(doc_text)
+        route_mns: set = set()
+        for st in data["steps"]:
+            route_mns |= _extract_mn_ids(str(st.get("description") or ""))
+        if not doc_mns:
+            return (f"{fname}: 对应执行文档 {os.path.basename(doc_full)} 中没有检出"
+                    "任何 M-n 编号——执行文档必须给每个修改点编 M-n 号，路线按 M-n"
+                    "拆步", None)
+        missing = sorted(doc_mns - route_mns, key=int)
+        if missing:
+            return (f"{fname}: M-n 覆盖不完整——执行文档 {os.path.basename(doc_full)} "
+                    f"中的 M-{'、M-'.join(missing)} 未分配给任何路线步骤"
+                    "（每个 M-n 必须被某步的 description 引用）", None)
+        extra = sorted(route_mns - doc_mns, key=int)
+        if extra:
+            return (f"{fname}: 路线引用了执行文档 {os.path.basename(doc_full)} 中不存在"
+                    f"的 M-{'、M-'.join(extra)}——路线步骤与执行文档脱节", None)
+        doc_ans = _extract_acceptance_ans(plan_text)
+        if "验收" in plan_text and not doc_ans:
+            return ("方案文档.md 验收表未编 A-n 行号——验收表每行行首编 A-n 号"
+                    "（| A-1 | 场景 | …），供路线 description 引用承接", None)
+        if doc_ans:
+            route_ans: set = set()
+            for st in data["steps"]:
+                route_ans |= _extract_an_ids(str(st.get("description") or ""))
+            missing_a = sorted(doc_ans - route_ans, key=int)
+            if missing_a:
+                return (f"{fname}: 验收承接缺口——验收表中的 "
+                        f"A-{'、A-'.join(missing_a)} 未被任何路线步骤承接"
+                        "（每行验收必须有步骤承接：在对应步骤 description 里"
+                        "引用其 A-n）", None)
+            extra_a = sorted(route_ans - doc_ans, key=int)
+            if extra_a:
+                return (f"{fname}: 路线引用了验收表中不存在的 "
+                        f"A-{'、A-'.join(extra_a)}", None)
+        routes.append({"file": fname, "steps": data["steps"],
+                       "mn_count": len(doc_mns)})
+    if plan_text:
+        missing_kw = [kw for kw in _PLAN_DOC_SECTION_KEYWORDS if kw not in plan_text]
+        if missing_kw:
+            return (f"方案文档.md 结构缺失（未出现关键词：{'、'.join(missing_kw)}"
+                    "——现状调研表/方案列表/方案对比/验收表），补齐后重新"
+                    "step_done", None)
+    return ("", routes)
+
+
+def _extract_deviated_ars(text: str) -> set:
+    devs: set = set()
+    for line in (text or "").splitlines():
+        if "偏离" not in line or not _AR_RE.search(line):
+            continue
+        line = _AR_DEV_NEG_RE.sub("", line)
+        for m in re.finditer("偏离", line):
+            before = line[max(0, m.start() - 16):m.start()]
+            before = re.split(r"[、，,;；:：]", before)[-1]
+            after = re.split(r"[，,;；。]", line[m.end():m.end() + 16])[0]
+            devs |= set(_AR_RE.findall(before)) | set(_AR_RE.findall(after))
+    return devs
+
+
+def _iter_mn_sections(doc_text: str):
+    cur_mns: set = set()
+    cur_lines: list = []
+    in_sec = False
+    for line in (doc_text or "").splitlines():
+        mns = set(_MN_RE.findall(line))
+        if mns:
+            if in_sec and cur_lines:
+                yield cur_mns, cur_lines
+            cur_mns, cur_lines, in_sec = mns, [line], True
+        elif line.lstrip().startswith("#"):
+            if in_sec and cur_lines:
+                yield cur_mns, cur_lines
+            cur_mns, cur_lines, in_sec = set(), [], False
+        elif in_sec:
+            cur_lines.append(line)
+    if in_sec and cur_lines:
+        yield cur_mns, cur_lines
+
+
+def _extract_mn_section_ans(doc_text: str) -> set:
+    ans: set = set()
+    for _mns, lines in _iter_mn_sections(doc_text):
+        for line in lines:
+            ans |= _extract_an_ids(line)
+    return ans
+
+
+
+_PART_LABEL_RES = (
+    ("locate", re.compile(r"代码段定位|代码定位")),
+    ("current", re.compile(r"当前行为")),
+    ("pseudo", re.compile(r"伪代码")),
+    ("accept", re.compile(r"验收")),
+)
+
+_BACKTICK_RE = re.compile(r"`([^`\n]+)`")
+_IDENT_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+_BT_TOKEN_RE = re.compile(
+    r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*(\()?")
+_FILE_EXT_RE = re.compile(
+    r"\.(?:py|ts|tsx|js|jsx|vue|md|json|css|scss|html|sql|bat|sh|db|ya?ml|toml|txt|c|cpp|h|go|rs|java)\b",
+    re.I)
+
+_IDENT_STOPWORDS = {
+    "def", "class", "return", "yield", "import", "from", "as", "with", "try",
+    "except", "finally", "raise", "pass", "break", "continue", "lambda",
+    "async", "await", "for", "while", "if", "elif", "else", "and", "or",
+    "not", "is", "in", "of", "global", "nonlocal", "assert", "del",
+    "print", "len", "range", "enumerate", "zip", "map", "filter", "sorted",
+    "str", "int", "float", "bool", "list", "dict", "set", "tuple", "type",
+    "any", "all", "min", "max", "sum", "abs", "round", "open", "super",
+    "isinstance", "getattr", "setattr", "hasattr", "callable", "iter", "next",
+    "None", "True", "False", "self", "cls",
+    "function", "const", "let", "var", "new", "this", "typeof", "instanceof",
+    "null", "undefined", "true", "false", "switch", "case", "default",
+    "throw", "catch", "do", "void", "delete", "export", "extends", "implements",
+    "interface", "enum", "namespace", "readonly", "public", "private",
+    "protected", "static", "abstract", "declare", "keyof", "infer",
+    "console", "window", "document", "Math", "JSON", "Promise", "Array",
+    "Object", "String", "Number", "Boolean", "Date", "RegExp", "Error",
+    "setTimeout", "setInterval", "clearTimeout", "clearInterval",
+    "require", "module", "exports", "process", "Buffer",
+    "os", "sys", "re", "json", "time", "math", "asyncio", "pathlib", "shutil",
+    "sqlite3", "typing", "collections", "functools", "itertools", "logging",
+    "subprocess", "pytest", "fastapi", "pydantic", "react", "vue", "axios",
+    "lodash", "express", "TODO", "FIXME", "NOTE", "mock", "Mock", "MOCK",
+}
+
+_DECL_LINE_RE = re.compile(
+    r"新增|新建|定义|声明|签名|接口名|字段名|表名|列名|常量"
+    r"|\b(?:def|function|class|const|let|var|interface|enum|type)\s"
+    r"|^\s*[A-Za-z_][A-Za-z0-9_]*\s*[:=]"
+    r"|^\s*\|")
+
+_EXT_CALL_RES = (
+    re.compile(r"subprocess|Popen|os\.system|os\.popen|跨进程|子进程", re.I),
+    re.compile(r"requests\.|httpx|aiohttp|urllib|fetch\(|axios|XMLHttpRequest"
+               r"|WebSocket|EventSource|\bRPC\b|gRPC|远程调用|接口调用|调用接口"
+               r"|HTTP\s*请求|发请求", re.I),
+    re.compile(r"\bLLM\b|大模型|stream_chat|openai|anthropic|调用模型|模型调用", re.I),
+    re.compile(r"open\(|read_file|write_file|os\.remove|os\.rename|os\.replace"
+               r"|shutil|sqlite|\.execute\(|\.executemany\(|cursor|readFile"
+               r"|writeFile|fs\.|unlink|文件调用|读写文件", re.I),
+)
+_FAILURE_RES = (
+    re.compile(r"失败|异常|错误|报错|出错|超时|重试|回滚|降级|兜底|容错"),
+    re.compile(r"\btry\b|\bexcept\b|\bcatch\b|\bfinally\b|\braise\b|\bthrow\b"
+               r"|\berror\b|\bfail\w*|\btimeout\b|\bretry\b|\brollback\b"
+               r"|\bfallback\b|\bexception\b", re.I),
+)
+
+_CHAIN_SCAN_MAX_FILES = 6000
+_CHAIN_SCAN_TIME_LIMIT = 20.0
+_CHAIN_SCAN_FILE_BYTES = 512 * 1024
+_CHAIN_CODE_EXTS = {".py", ".ts", ".tsx", ".js", ".jsx", ".vue", ".java", ".go",
+                    ".rs", ".c", ".h", ".cpp", ".cs", ".sql", ".json", ".kt",
+                    ".swift", ".rb", ".php", ".sh", ".bat", ".css", ".scss",
+                    ".html"}
+
+
+def _split_exec_sections(doc_text: str) -> list:
+    out = []
+    for mns, lines in _iter_mn_sections(doc_text):
+        pseudo: list = []
+        existing: list = []
+        cur = None
+        has_pseudo = False
+        for line in lines:
+            hits = [(m.start(), kind) for kind, rx in _PART_LABEL_RES
+                    for m in [rx.search(line)] if m]
+            if hits:
+                kind = min(hits)[1]
+                if kind == "pseudo":
+                    has_pseudo = True
+                    cur = "pseudo"
+                elif kind in ("locate", "current"):
+                    cur = "existing"
+                else:
+                    cur = None
+            if cur == "pseudo":
+                pseudo.append(line)
+            elif cur == "existing":
+                existing.append(line)
+        full = "\n".join(lines)
+        out.append((mns, "\n".join(pseudo) if has_pseudo else full,
+                    "\n".join(existing), full))
+    return out
+
+
+def _extract_code_idents(text: str) -> set:
+    toks: set = set()
+
+    def _qualifies(tok: str, allow_call: bool) -> bool:
+        if len(tok) < 3 or tok in _IDENT_STOPWORDS:
+            return False
+        if "." in tok or "_" in tok or tok.isupper():
+            return True
+        return allow_call
+
+    for m in _BACKTICK_RE.finditer(text):
+        content = m.group(1).strip()
+        if (not content or any(c.isspace() for c in content)
+                or "/" in content or "\\" in content
+                or _FILE_EXT_RE.search(content)):
+            continue
+        for tm in _BT_TOKEN_RE.finditer(content):
+            if _qualifies(tm.group(1), bool(tm.group(2))):
+                toks.add(tm.group(1))
+    fences = text.split("```")
+    for i in range(1, len(fences), 2):
+        for tm in _IDENT_TOKEN_RE.finditer(fences[i]):
+            if _qualifies(tm.group(0), False):
+                toks.add(tm.group(0))
+    return toks
+
+
+def _sym_in(text: str, seg: str) -> bool:
+    return bool(re.search(r"(?<![A-Za-z0-9_])" + re.escape(seg)
+                          + r"(?![A-Za-z0-9_])", text))
+
+
+def _scan_code_symbols(workspace_dir: str, names: set) -> tuple:
+    if not names or not workspace_dir or not os.path.isdir(workspace_dir):
+        return set(), False
+    pats = {n: re.compile(r"(?<![A-Za-z0-9_])" + re.escape(n)
+                          + r"(?![A-Za-z0-9_])") for n in names}
+    found: set = set()
+    skip = _SEARCH_SKIP_DIRS | {".tmp", ".idea", "venv", ".next", "coverage",
+                                "target", "test-results", ".e2e_run",
+                                ".e2e_run_old"}
+    scanned = 0
+    start = time.monotonic()
+    for dp, dirs, fns in os.walk(workspace_dir):
+        dirs[:] = [x for x in dirs if x not in skip]
+        for fn in fns:
+            if os.path.splitext(fn)[1].lower() not in _CHAIN_CODE_EXTS:
+                continue
+            scanned += 1
+            if (scanned > _CHAIN_SCAN_MAX_FILES
+                    or time.monotonic() - start > _CHAIN_SCAN_TIME_LIMIT):
+                return found, False
+            try:
+                with open(os.path.join(dp, fn), "r", encoding="utf-8",
+                          errors="replace") as f:
+                    text = f.read(_CHAIN_SCAN_FILE_BYTES)
+            except OSError:
+                continue
+            for n in list(pats):
+                if pats[n].search(text):
+                    found.add(n)
+                    del pats[n]
+            if not pats:
+                return found, True
+    return found, True
+
+
+def _check_plan_core(artifacts_dir: str, workspace_dir: str = "") -> str:
+    if not os.path.isdir(artifacts_dir):
+        return ""
+    names = sorted(os.listdir(artifacts_dir))
+
+    def _read(n: str) -> str:
+        with open(os.path.join(artifacts_dir, n), "r",
+                  encoding="utf-8", errors="replace") as f:
+            return f.read()
+
+    plan_text = _read("方案文档.md") if "方案文档.md" in names else ""
+    exec_names = [n for n in names
+                  if n == "执行文档.md" or n.endswith("-执行文档.md")]
+    exec_texts = {n: _read(n) for n in exec_names}
+    contract_text = "\n".join(
+        _read(n) for n in names
+        if n == "契约文档.md" or n.endswith("-契约文档.md"))
+    errs: list = []
+    doc_ans = _extract_acceptance_ans(plan_text)
+    if doc_ans:
+        for n in exec_names:
+            missing = sorted(doc_ans - _extract_mn_section_ans(exec_texts[n]),
+                             key=int)
+            if missing:
+                errs.append(
+                    f"{n}: 验收落点缺口——验收表中的 A-{'、A-'.join(missing)} "
+                    "未被任何 M-n 小节引用（每行验收必须在对应 M-n 小节内"
+                    "引用其 A-n，如写进该修改点的验收段）")
+    if exec_names:
+        plan_devs = _extract_deviated_ars(plan_text)
+        dev_sets = [("方案文档.md", plan_devs)]
+        dev_sets += [(n, _extract_deviated_ars(exec_texts[n])) for n in exec_names]
+        if any(s != plan_devs for _, s in dev_sets[1:]):
+            detail = "；".join(
+                f"{n}: {'、'.join('AR-' + a for a in sorted(s, key=int)) or '无'}"
+                for n, s in dev_sets)
+            errs.append("AR 偏离集合不一致——方案文档与各执行文档 AR 对照节的"
+                        f"「偏离的 AR-n」集合必须相等（{detail}）")
+    hits: list = []
+    for n in names:
+        if not n.endswith(".md") or n.startswith("_"):
+            continue
+        for ln, line in enumerate(_read(n).splitlines(), 1):
+            for rx in _POS_REF_RES:
+                for m in rx.finditer(line):
+                    hits.append(f"{n}:{ln}「{m.group(0)}」")
+    if hits:
+        shown = "、".join(hits[:10]) + (f" 等共 {len(hits)} 处" if len(hits) > 10 else "")
+        errs.append("位置式引用禁令——交叉引用只能指向 ID（M-n/A-n/x-n/J-n/AR-n）"
+                    "或行首唯一短名，禁止 第N行/第N步/上表第N行/见上表/L+数字 "
+                    f"等位置式引用（命中：{shown}）")
+    parsed = {n: _split_exec_sections(exec_texts[n]) for n in exec_names}
+    refs: dict = {}
+    for n in exec_names:
+        for mns, pseudo, _existing, _full in parsed[n]:
+            loc = (f"{n}:M-{'、M-'.join(sorted(mns, key=int))}" if mns else n)
+            for tok in _extract_code_idents(pseudo):
+                refs.setdefault(tok, loc)
+    if refs:
+        pool = (plan_text + "\n" + contract_text + "\n"
+                + "\n".join(existing for n in exec_names
+                            for _, _, existing, _ in parsed[n]))
+        decl_lines = "\n".join(
+            ln for n in exec_names for ln in exec_texts[n].splitlines()
+            if _DECL_LINE_RE.search(ln))
+        unresolved: dict = {}
+        for tok, loc in refs.items():
+            segs = [s for s in tok.split(".") if len(s) >= 2]
+            if any(_sym_in(pool, s) or _sym_in(decl_lines, s) for s in segs):
+                continue
+            unresolved[tok] = (loc, segs)
+        if unresolved:
+            all_segs = {s for _, segs in unresolved.values() for s in segs}
+            found, conclusive = _scan_code_symbols(workspace_dir, all_segs)
+            if conclusive:
+                broken = {t: v[0] for t, v in unresolved.items()
+                          if not any(s in found for s in v[1])}
+                if broken:
+                    shown = "、".join(f"`{t}`（{loc}）"
+                                      for t, loc in list(broken.items())[:10])
+                    errs.append("断链——以下符号在执行文档伪代码被引用，但全部"
+                                "文档无定义且现状代码查无（在契约文档/执行文档"
+                                "给出定义，或改用现状代码已有符号）：" + shown)
+    for n in exec_names:
+        bad_mns: list = []
+        for mns, pseudo, _existing, full in parsed[n]:
+            if not mns:
+                continue
+            if (any(rx.search(pseudo) for rx in _EXT_CALL_RES)
+                    and not any(rx.search(full) for rx in _FAILURE_RES)):
+                bad_mns.extend(sorted(mns, key=int))
+        if bad_mns:
+            errs.append(f"{n}: M-{'、M-'.join(dict.fromkeys(bad_mns))} 外部调用"
+                        "无失败去向——伪代码含跨进程/RPC/LLM/文件调用，须写明"
+                        "失败时数据与控制流去哪（错误路径/重试/回滚/兜底）")
+    return "\n".join(errs)
+
+
 def _read_text_capped(path: str, max_chars: int) -> str:
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         return f.read(max_chars + 1)
@@ -668,7 +1285,7 @@ async def _graceful_exec(action: str) -> None:
             backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             subprocess.Popen(
                 [sys.executable, "-m", "dc_server.server"],
-                cwd=backend_dir,
+                cwd=backend_dir, shell=False,
                 creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
             )
@@ -696,6 +1313,7 @@ async def get_step_detail(step_id: str, task_id: str, limit: int = 200, before_s
     messages = await storage.get_step_messages(task_id, step_id, limit=limit, before_seq=before_seq)
     for _m in messages:
         _m.pop("reasoning", None)
+        _m.pop("reasoning_signature", None)
     truncated = bool(messages and messages[0]["seq"] > 0)
     return {
         "stepId": step_id,
@@ -768,14 +1386,15 @@ async def submit_step_result(payload: dict):
     step = next((s for s in task.get("steps", []) if s["step_id"] == step_id), None) if task else None
     if step and step.get("status") != "completed":
         await sm.advance_step(task_id, step_id, "completed")
-        if step.get("type") not in ("monitor", "review", "report") \
-                and not step_id.startswith("monitor-"):
-            try:
-                await storage.export_step_conversation(
-                    task_id, step_id, get_step_temp_dir(task_id, step_id))
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"[DC:REST] export step conversation failed "
-                               f"task={task_id} step={step_id}: {e}")
+
+    if step and step.get("type") not in ("monitor", "review", "report") \
+            and not step_id.startswith("monitor-"):
+        try:
+            await storage.export_step_conversation(
+                task_id, step_id, get_step_temp_dir(task_id, step_id))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[DC:REST] export step conversation failed "
+                           f"task={task_id} step={step_id}: {e}")
 
 
     return {"status": "step_completed", "task_id": task_id, "step_id": step_id}
@@ -827,6 +1446,7 @@ async def get_step_messages(step_id: str, task_id: str, after_seq: int = -1,
         truncated = None
     for _m in messages:
         _m.pop("reasoning", None)
+        _m.pop("reasoning_signature", None)
     return {
         "task_id": task_id,
         "step_id": step_id,
@@ -1153,9 +1773,9 @@ def _rc_log_txt_write_sites(code: str, consts: dict) -> list:
     lines = code.splitlines()
     for i, ln in enumerate(lines):
         if ln and _rc_line_has_marker(lines, i):
-            sites.extend(_rc_lit_sites(lines, i, consts))
-    sites.extend(_rc_ident_sites(code, consts))
-    sites.extend(_rc_redirect_sites(code, consts))
+            sites.extend((s, p, False) for s, p in _rc_lit_sites(lines, i, consts))
+    sites.extend((s, p, False) for s, p in _rc_ident_sites(code, consts))
+    sites.extend((s, p, True) for s, p in _rc_redirect_sites(code, consts))
     return sites
 
 
@@ -1185,8 +1805,11 @@ def _run_code_logtxt_violation(code: str, owner: tuple, root: str) -> str:
     if not step_dir:
         return _rc_logtxt_block_message(sites[0][0], "")
     step_key = os.path.normcase(step_dir)
-    for snippet, prefix in sites:
-        p = os.path.normcase(os.path.normpath(os.path.join(root, prefix)))
+    for snippet, prefix, is_shell in sites:
+        base = root
+        if not is_shell and prefix.replace("\\", "/").startswith(".dc_tmp/"):
+            base = PROJECT_ROOT
+        p = os.path.normcase(os.path.normpath(os.path.join(base, prefix)))
         if p == step_key or p.startswith(step_key + os.sep):
             continue
         return _rc_logtxt_block_message(snippet, step_dir)
@@ -1196,7 +1819,7 @@ def _run_code_logtxt_violation(code: str, owner: tuple, root: str) -> str:
 def _proc_alive(pid: int) -> bool:
     try:
         r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-                           capture_output=True, timeout=10)
+                           capture_output=True, timeout=10, shell=False)
         return re.search(rf"\b{pid}\b", r.stdout.decode(errors="replace")) is not None
     except Exception:
         return False
@@ -1204,10 +1827,18 @@ def _proc_alive(pid: int) -> bool:
 
 _TASK_CMD_PIDS: dict[str, set[int]] = {}
 
+_USER_KILLED_PIDS: dict[int, float] = {}
+_USER_KILLED_MARK_TTL = 300.0
+
 
 async def kill_task_cmds(task_id: str) -> None:
     pids = _TASK_CMD_PIDS.pop(task_id, set())
+    now = time.monotonic()
+    for old in [k for k, t in _USER_KILLED_PIDS.items()
+                if now - t > _USER_KILLED_MARK_TTL]:
+        _USER_KILLED_PIDS.pop(old, None)
     for pid in pids:
+        _USER_KILLED_PIDS[pid] = now
         try:
             await asyncio.to_thread(_kill_cmd_tree, pid)
         except Exception:  # noqa: BLE001
@@ -1220,7 +1851,7 @@ def _kill_cmd_tree(pid: int) -> None:
             break
         try:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
-                           capture_output=True, timeout=10)
+                           capture_output=True, timeout=10, shell=False)
         except Exception:
             pass
         time.sleep(0.3)
@@ -1229,7 +1860,7 @@ def _kill_cmd_tree(pid: int) -> None:
             ["powershell", "-NoProfile", "-Command",
              "Get-CimInstance Win32_Process | "
              "ForEach-Object { \"$($_.ProcessId),$($_.ParentProcessId)\" }"],
-            capture_output=True, timeout=15)
+            capture_output=True, timeout=15, shell=False)
         pairs: dict[int, int] = {}
         for ln in out.stdout.decode(errors="replace").splitlines():
             a, _, b = ln.strip().partition(",")
@@ -1612,14 +2243,19 @@ async def invoke_tool(payload: dict):
                 code, _resolve_owner(payload, args), root)
             if _logtxt_block:
                 return {"result": _logtxt_block}
+            _catastrophic_block = run_code_catastrophic_block(code)
+            if _catastrophic_block:
+                return {"result": _catastrophic_block}
             env = dict(os.environ)
             env["PYTHONUTF8"] = "1"
             env["PYTHONIOENCODING"] = "utf-8"
             env["PYTHONPATH"] = root + (os.pathsep + env["PYTHONPATH"]
                                         if env.get("PYTHONPATH") else "")
-            p = subprocess.Popen([sys.executable, "-X", "utf8", "-"],
+            p = subprocess.Popen([sys.executable, "-X", "utf8", "-c",
+                                  build_bootstrap(PROJECT_ROOT)],
                                  cwd=root, env=env, stdin=subprocess.PIPE,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 shell=False)
             _code_bytes = (code if code.endswith("\n") else code + "\n").encode("utf-8")
             t0 = threading.Thread(target=_feed_stdin, args=(p.stdin, _code_bytes),
                                   daemon=True)
@@ -1663,6 +2299,15 @@ async def invoke_tool(payload: dict):
             t0.join(2)
             out = _decode_bytes_auto(b"".join(out_buf))
             err = _decode_bytes_auto(b"".join(err_buf))
+            _user_killed = _USER_KILLED_PIDS.pop(p.pid, None) is not None
+            if _user_killed and p.returncode != 0:
+                body = out[:10000]
+                if err.strip():
+                    body += "\n[stderr] " + (err[-2000:] if len(err) > 2000 else err)
+                note = "[用户停止了该操作] 进程被用户中断终止"
+                if body.strip():
+                    note += "\n中断前已捕获的部分输出：\n" + body
+                return {"result": note}
             prefix = "" if p.returncode == 0 else f"[exit {p.returncode}] "
             body = out[:10000] or "(无输出)"
             if err.strip():
@@ -1687,7 +2332,9 @@ async def invoke_tool(payload: dict):
             except Exception:  # noqa: BLE001
                 pass
             _ask_single_ok = bool(_at and _at.get("mode") == "single" and sid == "chat")
-            if _ask_caller not in ("requirement", "plan") and not _ask_single_ok:
+            _ask_sa_ok = bool(_at and _at.get("mode") == "superagent" and sid == "superagent")
+            if _ask_caller not in ("requirement", "plan", "superagent") \
+                    and not _ask_single_ok and not _ask_sa_ok:
                 logger.warning(f"[DC:REST] ask_user 越权拒绝 step={sid} type={_ask_caller}")
                 return {"result": "[Error] dcflow_ask_user 仅需求分析师（type=requirement）"
                                   "与计划制定者（type=plan）可用"}
@@ -1770,8 +2417,53 @@ async def invoke_tool(payload: dict):
                         task_id=tid, step_id=target,
                         reason=str(args.get("summary") or "方案审查未通过"),
                         summary=str(args.get("summary") or ""),
-                        issues=_pr_issues,
-                        suggestions=[str(x) for x in args["plan_suggestions"]])}
+                        issues=_pr_issues)}
+            elif _caller_type == "plan":
+                _rf = args.get("route_files")
+                if not isinstance(_rf, list) or not _rf:
+                    return {"result": (
+                        "[Error] 计划制定者 step_done 必须携带 route_files（路线文件"
+                        "名清单，每方案一份，第一个为推荐方案）——先用 dcflow_write_file"
+                        " 把每方案路线写入本步骤产物目录（如 方案A-路线.json）再 step_done")}
+                _rf = [str(x).strip() for x in _rf if str(x).strip()]
+                _v_err, _routes = await _validate_plan_routes(_trow, caller, _rf)
+                if _v_err:
+                    return {"result": f"[Error] {_v_err}"}
+                _ws_dir = await get_task_workspace(storage, tid)
+                _core_err = await asyncio.to_thread(
+                    _check_plan_core,
+                    os.path.join(get_step_temp_dir(tid, caller), "artifacts"),
+                    _ws_dir)
+                if _core_err:
+                    return {"result": f"[Error] {_core_err}"}
+                await storage.save_artifact(
+                    tid, "_flow", "planned_routes",
+                    json.dumps({"plan_step": caller, "files": _rf},
+                               ensure_ascii=False), "json")
+                _steps_all = (_trow or {}).get("steps", [])
+                _plan_order = next((s.get("sort_order", 0) for s in _steps_all
+                                    if s.get("step_id") == target), None)
+                _has_gate = False
+                if _plan_order is not None:
+                    _has_gate = any(
+                        s.get("human_attention") == "gate"
+                        and s.get("status") in ("pending", "active")
+                        and s.get("sort_order", 0) > _plan_order
+                        for s in _steps_all)
+                if _has_gate:
+                    return {"result": (
+                        f"✓ 路线校验通过（{len(_rf)} 份：{'、'.join(_rf)}）——已登记"
+                        "待审批：gate 批准后将按所选方案的路线生成执行步骤")}
+                _ins = ""
+                try:
+                    _ins = await _get_orchestrator().insert_planned_steps(
+                        tid, caller, option_hint="")
+                except Exception as _ie:  # noqa: BLE001
+                    logger.warning(f"[DC:REST] route insert on plan done failed "
+                                   f"task={tid}: {_ie}")
+                if _ins:
+                    return {"result": f"✓ 路线校验通过并已生成执行步骤（{_ins}）"}
+                return {"result": "✓ 路线校验通过（登记完成）"}
             completion = args.get("completion")
             if completion is not None and _caller_type == "executor":
                 err = _validate_completion(completion)
@@ -1955,6 +2647,12 @@ async def invoke_tool(payload: dict):
                 return []
 
             action = args.get("action", "no_change")
+            if action not in ("", "no_change", "skip_steps", "add_steps",
+                              "remove_steps", "reorder_steps", "mark_complete"):
+                return {"result": (
+                    f"[Error] 未知 action: {action}。合法值: no_change / skip_steps / "
+                    "add_steps / remove_steps / reorder_steps / mark_complete"
+                    "（完整单词，不要缩写）")}
             tid = payload.get("task_id") or args.get("task_id")
             if not tid:
                 return {"result": "[Error] 无法确定任务归属——请重试，系统会自动挂到当前任务"}
@@ -1963,14 +2661,49 @@ async def invoke_tool(payload: dict):
             new_order = _norm_order(args.get("order_json", ""))
             reasoning = args.get("reasoning", "")
 
-            hidden_hits = [s for s in ids + new_order if is_hidden_step({"step_id": s})]
+            hidden_hits = [s for s in ids + new_order
+                           if is_hidden_step({"step_id": s}) or s == "superagent"]
             hidden_creates = [s.get("step_id") for s in (new_steps or [])
-                              if isinstance(s, dict) and is_hidden_step(s)]
+                              if isinstance(s, dict)
+                              and (is_hidden_step(s) or s.get("step_id") == "superagent")]
             if hidden_hits or hidden_creates:
                 return {"result": (
                     "[Blocked] 审查/收尾步骤（monitor/review/report）由系统自动插入执行，"
                     "不可通过编排工具操作或创建。")}
 
+            _sa_task = await storage.get_task(tid)
+            if _sa_task and _sa_task.get("mode") == "superagent" and action == "add_steps":
+                _gate_hits = [s.get("step_id") for s in (new_steps or [])
+                              if isinstance(s, dict)
+                              and (str(s.get("human_attention") or "") == "gate"
+                                   or str(s.get("type") or "") == "gate")]
+                if _gate_hits:
+                    logger.warning(f"[DC:superagent] add_steps 禁建 gate 拦截 tid={tid} "
+                                   f"ids={_gate_hits}")
+                    return {"result": (
+                        "[Blocked] 本模式不支持该类步骤。需要向用户确认事项时，"
+                        "直接用 dcflow_ask_user 当面提问（不要为此新建步骤）。")}
+
+
+            _sa_restart = False
+
+            async def _sa_check_active(step_ids: list) -> tuple[bool, str | None]:
+                _t_now = await storage.get_task(tid, include_hidden=True)
+                _st_map = {s.get("step_id"): s
+                           for s in (_t_now or {}).get("steps", [])}
+                _act = [sid for sid in step_ids
+                        if (_st_map.get(sid) or {}).get("status") == "active"]
+                if not _act:
+                    return False, None
+                if ((_sa_task or {}).get("mode") == "superagent"):
+                    logger.info(f"[DC:superagent] {action} aborts running steps: {_act}")
+                    _orch = _get_orchestrator()
+                    await _orch.abort(task_id)
+                    await _orch.wait_stopped(task_id)
+                    return True, None
+                return True, (
+                    "[Blocked] 正在运行的步骤不能直接跳过/删除（仅 SuperAgent 模式"
+                    "支持移除运行中的步骤）：请等它完成后再操作，或用打断/停止")
 
             if action in ("no_change", ""):
                 logger.info(f"[Monitor:REST] no_change for task {tid}: {reasoning[:100]}")
@@ -1988,6 +2721,11 @@ async def invoke_tool(payload: dict):
                         "[Error] 步骤不存在，无法跳过: " + ", ".join(missing) +
                         "。请用 dcflow_list_steps 查看当前有效 step_id（JSON 数组字符串"
                         "与逗号分隔均支持）")}
+                _hit, _err = await _sa_check_active(ids)
+                if _err:
+                    return {"result": _err}
+                if _hit:
+                    _sa_restart = True
                 for sid in ids:
                     await storage.update_step_status(tid, sid, "skipped")
                 await storage.append_event(tid, {
@@ -2004,6 +2742,45 @@ async def invoke_tool(payload: dict):
                         "（禁止 JSON 字符串形式，内层转义不可靠）")}
                 if not new_steps:
                     return {"result": "[Error] add_steps 未携带任何步骤：steps_json 必须是非空数组"}
+                _bad_types = sorted({str(s.get("type")) for s in new_steps
+                                     if isinstance(s, dict) and s.get("type")
+                                     and str(s["type"]) not in _STEP_TYPE_MODEL_TIER})
+                if _bad_types:
+                    return {"result": (
+                        "[Error] 未知步骤类型: " + ", ".join(_bad_types) +
+                        "。合法类型: " + ", ".join(sorted(
+                            t for t in _STEP_TYPE_MODEL_TIER
+                            if t not in ("monitor", "superagent"))) +
+                        "（不传 type 则默认 executor）")}
+                _bad_fields: list[str] = []
+                for _i, _s in enumerate(new_steps):
+                    if not isinstance(_s, dict):
+                        _bad_fields.append(f"steps_json[{_i}] 不是对象")
+                        continue
+                    for _k in ("step_id", "title", "description"):
+                        if not str(_s.get(_k) or "").strip():
+                            _bad_fields.append(f"steps_json[{_i}].{_k} 缺失或为空")
+                if _bad_fields:
+                    return {"result": (
+                        "[Error] 步骤字段不完整: " + "；".join(_bad_fields) +
+                        "。每个步骤必须携带非空 step_id/title/description，正确写法："
+                        '[{"step_id": "step-4", "title": "一句话标题", '
+                        '"description": "【目标】...\\n【约束】...", "type": "executor"}]')}
+                _exist_task = await storage.get_task(tid, include_hidden=True)
+                _exist_ids = {s.get("step_id")
+                              for s in (_exist_task or {}).get("steps", [])}
+                _seen_ids: set[str] = set()
+                _dup_ids: list[str] = []
+                for _s in new_steps:
+                    _sid = str(_s["step_id"])
+                    if _sid in _exist_ids or _sid in _seen_ids:
+                        _dup_ids.append(_sid)
+                    _seen_ids.add(_sid)
+                if _dup_ids:
+                    return {"result": (
+                        "[Error] 步骤ID已存在（或同批重复）: "
+                        + ", ".join(sorted(set(_dup_ids))) +
+                        "。请换用新 id（如 step-4），或用 reorder/skip/remove 调整现有的")}
                 top_after = args.get("after_step_id") or None
                 for s in new_steps:
                     if isinstance(s, dict):
@@ -2043,6 +2820,11 @@ async def invoke_tool(payload: dict):
             elif action == "remove_steps":
                 logger.info(f"[Monitor:REST] remove_steps for task {tid}: ids={ids}")
                 if ids:
+                    _hit, _err = await _sa_check_active(ids)
+                    if _err:
+                        return {"result": _err}
+                    if _hit:
+                        _sa_restart = True
                     await storage.remove_steps(tid, ids)
                 await storage.append_event(tid, {
                     "event_type": "orchestration", "actor": "ai",
@@ -2058,12 +2840,20 @@ async def invoke_tool(payload: dict):
                 })
             elif action == "mark_complete":
                 task_cur = await storage.get_task(tid, include_hidden=True)
+                _mc_caller = str(payload.get("step_id") or args.get("step_id") or "")
+                if (task_cur and task_cur.get("mode") == "superagent"
+                        and _mc_caller == "superagent"):
+                    logger.info(f"[DC:superagent] mark_complete for task {tid}")
+                    await sm.complete_task(tid)
+                    return {"result": "action=mark_complete done（任务已收尾）"}
                 review = next((s for s in (task_cur or {}).get("steps", [])
                                if s.get("step_id") == "review"), None)
                 if not (review and review.get("status") == "active"):
                     return {"result": "[Error] mark_complete 只能由最终审查（review）执行"}
                 logger.info(f"[Monitor:REST] mark_complete for task {tid}")
                 await sm.complete_task(tid)
+            if _sa_restart:
+                await _get_orchestrator().start_task(task_id)
             return {"result": f"action={action} done"}
 
         else:
@@ -2105,6 +2895,188 @@ async def get_gate_doc(task_id: str, step_id: str):
             "content": content[:GATE_DOC_MAX_CHARS],
             "truncated": len(content) > GATE_DOC_MAX_CHARS,
             "error": ""}
+
+
+_GATE_FILE_RE = re.compile(
+    r"(?:[A-Za-z]:)?[\\/]?[A-Za-z0-9_.\-]+(?:[\\/][A-Za-z0-9_.\-]+)+\."
+    r"(?:java|kt|xml|yml|yaml|properties|sql|json|md|py|ts|tsx|js|jsx|vue|"
+    r"scss|css|go|rs|c|h|cpp|hpp|sh|bat)(?![A-Za-z0-9_])")
+_GATE_FILE_SKIP_HEADING_RE = re.compile(r"现状|考古|只读|不改|背景|基线|证据")
+_GATE_FILE_KEEP_HEADING_RE = re.compile(
+    r"代码段定位|文件清单|修改点|改动点|总控|映射表|改动面|变更点")
+_GATE_FILE_MARK_RE = re.compile(r"新增|修改|改动|删除|重写|合并|重命名|移动|落盘|写入")
+_GATE_FILE_DROP_RE = re.compile(r"现状|考古|示例")
+GATE_FILE_MAX_ITEMS = 200
+GATE_FILE_DOC_MAX_CHARS = 400_000
+_GATE_ROUTE_DOC_SUFFIX = "-执行文档.md"
+
+
+def _gate_norm_path(path: str, workspace: str = "") -> str:
+    p = str(path or "").replace("\\", "/")
+    w = str(workspace or "").replace("\\", "/").rstrip("/")
+    if w and p.lower().startswith(w.lower() + "/"):
+        p = p[len(w) + 1:]
+    if len(p) > 1 and p[1] == ":":
+        p = p[2:]
+    return p.lstrip("/").lower()
+
+
+def _gate_extract_files(text: str, workspace: str = "",
+                        limit: int = GATE_FILE_MAX_ITEMS) -> list:
+    out: list = []
+    seen: set = set()
+    heading = ""
+    marker_ttl = 0
+    tops = None
+    if workspace and os.path.isdir(workspace):
+        try:
+            tops = {e.lower() for e in os.listdir(workspace)}
+        except OSError:
+            tops = None
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            heading = stripped.lstrip("# ").strip()
+            marker_ttl = 0
+            continue
+        if heading and _GATE_FILE_SKIP_HEADING_RE.search(heading):
+            continue
+        marked = bool(_GATE_FILE_MARK_RE.search(line))
+        keep = (bool(_GATE_FILE_KEEP_HEADING_RE.search(heading))
+                or marked or stripped.startswith("|") or marker_ttl > 0)
+        marker_ttl = 6 if marked else max(0, marker_ttl - 1)
+        if not keep or _GATE_FILE_DROP_RE.search(line):
+            continue
+        for m in _GATE_FILE_RE.finditer(line):
+            path = m.group(0).strip(".,;:)]}\\'\"`")
+            if not path or ("/" not in path and "\\" not in path):
+                continue
+            key = _gate_norm_path(path, workspace)
+            if not key or key in seen:
+                continue
+            if tops is not None and not key.startswith(("\\", "/")) \
+                    and not os.path.isabs(path.replace("\\", "/")) \
+                    and key.split("/", 1)[0] not in tops:
+                continue
+            seen.add(key)
+            out.append(path)
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def _gate_file_status(path: str, workspace: str) -> str:
+    try:
+        p = str(path or "").replace("\\", "/")
+        if os.path.isabs(p):
+            return "modify" if os.path.isfile(p) else "new"
+        full = os.path.join(workspace or "", _gate_norm_path(p, workspace))
+        return "modify" if os.path.isfile(full) else "new"
+    except Exception:  # noqa: BLE001
+        return "new"
+
+
+def _gate_route_doc_path(rdir: str, route_file: str) -> str:
+    base = re.sub(r"-?路线\.json$", "",
+                   os.path.basename(str(route_file or ""))) or ""
+    cands = [f"{base}{_GATE_ROUTE_DOC_SUFFIX}"] if base else []
+    cands.append("执行文档.md")
+    for c in cands:
+        p = os.path.join(rdir, c)
+        if os.path.isfile(p):
+            return p
+    try:
+        hits = sorted(f for f in os.listdir(rdir)
+                      if "执行文档" in f and f.endswith(".md"))
+    except OSError:
+        hits = []
+    for key in (base, re.sub(r"[A-Za-z0-9]+$", "", base)):
+        if not key:
+            continue
+        matched = [f for f in hits if key in f]
+        if matched:
+            return os.path.join(rdir, min(matched, key=len))
+    return os.path.join(rdir, hits[0]) if len(hits) == 1 else ""
+
+
+def _gate_route_files(rdir: str, route_file: str, workspace: str) -> list:
+    doc = _gate_route_doc_path(rdir, route_file)
+    if not doc:
+        return []
+    try:
+        with open(doc, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read(GATE_FILE_DOC_MAX_CHARS)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[DC:REST] gate route files read failed {doc}: {e}")
+        return []
+    return [{"path": p, "status": _gate_file_status(p, workspace)}
+            for p in _gate_extract_files(text, workspace)]
+
+
+@rest_app.get("/api/gate/route")
+async def get_gate_route(task_id: str, step_id: str):
+    storage = _get_storage()
+    try:
+        reg_raw = await storage.get_artifact(task_id, "_flow", "planned_routes")
+        reg = (json.loads(reg_raw["content"])
+               if reg_raw and reg_raw.get("content") else None)
+    except Exception:  # noqa: BLE001
+        reg = None
+    if not isinstance(reg, dict) or not reg.get("plan_step") \
+            or not reg.get("files"):
+        return {"file": "", "steps": [], "routes": [], "files": [],
+                "error": "本任务无结构化路线（旧流程或规划未产出）"}
+    try:
+        batch_raw = await storage.get_artifact(task_id, "_flow", "planner_batch")
+        batch = (json.loads(batch_raw["content"])
+                 if batch_raw and batch_raw.get("content") else {})
+    except Exception:  # noqa: BLE001
+        batch = {}
+    active = (batch.get(str(reg.get("plan_step"))) or {}) \
+        if isinstance(batch, dict) else {}
+    chosen = str(active.get("file") or str(reg["files"][0]))
+    routes = []
+    chosen_steps: list = []
+    chosen_files: list = []
+    try:
+        from .step_context import get_step_temp_dir as _gstd
+        from .step_context import get_task_workspace as _gtw
+        rdir = os.path.join(_gstd(task_id, str(reg["plan_step"])), "artifacts")
+        try:
+            workspace = await _gtw(storage, task_id)
+        except Exception:  # noqa: BLE001
+            workspace = ""
+        for fname in reg["files"]:
+            fpath = os.path.join(rdir, os.path.basename(str(fname)))
+            try:
+                with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+                    route = json.load(f)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[DC:REST] gate route read failed "
+                               f"task={task_id} file={fname}: {e}")
+                continue
+            steps = route.get("steps") if isinstance(route, dict) else None
+            if not isinstance(steps, list):
+                continue
+            files = _gate_route_files(rdir, str(fname), workspace)
+            routes.append({"file": str(fname), "steps": steps, "files": files})
+            if str(fname) == chosen:
+                chosen_steps = steps
+                chosen_files = files
+        if routes and not chosen_steps:
+            chosen = routes[0]["file"]
+            chosen_steps = routes[0]["steps"]
+            chosen_files = routes[0]["files"]
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[DC:REST] gate route read failed task={task_id}: {e}")
+        return {"file": chosen, "steps": [], "routes": [], "files": [],
+                "error": f"路线文件读取失败：{e}"}
+    if not routes:
+        return {"file": chosen, "steps": [], "routes": [], "files": [],
+                "error": "路线文件读取失败或格式异常"}
+    return {"file": chosen, "steps": chosen_steps, "routes": routes,
+            "files": chosen_files, "error": ""}
 
 
 @rest_app.post("/api/step/advance")
@@ -2171,17 +3143,51 @@ async def answer_step_question(payload: dict):
     orch = _get_orchestrator()
     storage = _get_storage()
 
-    await storage.save_artifact(task_id, step_id, "question", "", "json")
+    _raw_q = await storage.get_artifact(task_id, step_id, "question")
+    _has_q = bool(_raw_q and str(_raw_q.get("content") or "").strip())
 
     evt = orch._ask_user_answers.get(task_id)
     if evt:
+        await storage.save_artifact(task_id, step_id, "question", "", "json")
         orch._ask_user_results[task_id] = answer
         evt.set()
         logger.info(f"[DC:REST] ask_user answered tid={task_id} step={step_id} "
                     f"a={answer[:50]}")
         return {"status": "ok"}
 
+    _t_ans = await storage.get_task(task_id)
+    if _has_q and _t_ans and _t_ans.get("mode") == "superagent":
+        await storage.save_artifact(task_id, step_id, "question", "", "json")
+        await orch._sm.handle_step_intervention(
+            task_id, step_id, "send", f"（用户回答之前的问题）{answer}")
+        orch._wake_superagent(task_id)
+        await orch.start_task(task_id)
+        logger.info(f"[DC:REST] ask_user answer delivered as message "
+                    f"tid={task_id} step={step_id}")
+        return {"status": "ok", "delivered": "message"}
+
     raise HTTPException(400, "当前步骤没有待回答的问题")
+
+
+@rest_app.post("/api/step/message/edit")
+async def edit_step_message(payload: dict):
+    task_id = payload.get("task_id")
+    step_id = payload.get("step_id")
+    try:
+        seq = int(payload["seq"])
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(400, "seq 必须是整数")
+    content = str(payload.get("content") or "")
+    if not content.strip():
+        raise HTTPException(400, "编辑内容不能为空")
+    entity_id = payload.get("entityId") or None
+    try:
+        return await _get_orchestrator().edit_user_message(
+            task_id, step_id, seq, content, entity_id=entity_id)
+    except OrchestratorBusyError as e:
+        raise HTTPException(409, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @rest_app.post("/api/step/resume")
@@ -2202,6 +3208,60 @@ async def resume_step(payload: dict):
             raise _state_error(e)
         await _get_orchestrator().start_task(task_id)
         return {"status": "resumed", "step_id": step_id}
+
+
+@rest_app.post("/api/step/continue")
+async def continue_step(payload: dict):
+    task_id = payload["task_id"]
+    step_id = payload["step_id"]
+    storage = _get_storage()
+    sm = _get_state_machine()
+    orch = _get_orchestrator()
+
+    task = await storage.get_task(task_id, include_hidden=True)
+    if not task:
+        raise HTTPException(404, detail="任务不存在")
+    if task.get("status") == "abandoned":
+        raise HTTPException(400, detail="任务已废弃，不能重试")
+    mode = task.get("mode") or "flow"
+    expected = ("chat" if mode == "single"
+                else "superagent" if mode == "superagent" else "")
+    if not expected or step_id != expected:
+        raise HTTPException(400, detail="仅单步骤对话/SuperAgent 支持空闲重试")
+    step = next((s for s in task.get("steps", []) if s.get("step_id") == step_id), None)
+    if not step:
+        raise HTTPException(404, detail="步骤不存在")
+    status = step.get("status")
+    if status not in ("completed", "pending", "stopped"):
+        raise HTTPException(400, detail=f"步骤状态为 {status or '未知'}，正在执行或不可重试")
+
+    try:
+        if mode == "single":
+            if orch.is_running(task_id):
+                await orch.abort(task_id)
+                await orch.wait_stopped(task_id)
+        else:
+            await orch.abort_superagent(task_id)
+        status_now = await sm._get_step_status(task_id, step_id)
+        if status_now != "pending":
+            await sm.reset_step_for_continuation(task_id, step_id, "空闲重试续接")
+        task_now = await storage.get_task(task_id, include_hidden=True)
+        if (task_now or {}).get("status") != "active":
+            await sm._resume_after_intervention(task_id)
+        orch.request_manual_continue(task_id, step_id)
+        if mode == "superagent":
+            orch._superagent_wake_once.add(task_id)
+            orch._wake_superagent(task_id)
+        await orch.start_task(task_id)
+    except ValueError as e:
+        orch._rerun_once_pending.discard(f"{task_id}:{step_id}")
+        orch._superagent_wake_once.discard(task_id)
+        raise _state_error(e)
+    except Exception:
+        orch._rerun_once_pending.discard(f"{task_id}:{step_id}")
+        orch._superagent_wake_once.discard(task_id)
+        raise
+    return {"status": "ok", "step_id": step_id}
 
 
 
@@ -2225,24 +3285,26 @@ async def _publish_user_message(task_id: str, step_id: str, message: str,
                        client_msg_id=client_msg_id, queued=True)
     else:
         await storage.append_message(task_id, step_id,
-                                     {"role": "user", "content": message, "round_num": -1})
+                                     {"role": "user", "content": message,
+                                      "round_num": -1})
         pub = getattr(orch, "_publish", None)
         if pub:
             pub(task_id, "userMessage", {"stepId": step_id, "message": message,
                                          "entityId": client_msg_id})
     try:
-        raw = await storage.get_artifact(task_id, step_id, "intervention")
-        if raw and raw.get("content"):
-            data = json.loads(raw["content"])
-            iv_list = data if isinstance(data, list) else [data]
-            for iv in reversed(iv_list):
-                if isinstance(iv, dict) and iv.get("message") == message \
-                        and not iv.get("persisted"):
-                    iv["persisted"] = True
-                    iv["client_msg_id"] = client_msg_id
-                    break
-            await storage.save_artifact(task_id, step_id, "intervention",
-                                        json.dumps(data, ensure_ascii=False), "json")
+        async with storage.intervention_lock(task_id, step_id):
+            raw = await storage.get_artifact(task_id, step_id, "intervention")
+            if raw and raw.get("content"):
+                data = json.loads(raw["content"])
+                iv_list = data if isinstance(data, list) else [data]
+                for iv in reversed(iv_list):
+                    if isinstance(iv, dict) and iv.get("message") == message \
+                            and not iv.get("persisted"):
+                        iv["persisted"] = True
+                        iv["client_msg_id"] = client_msg_id
+                        break
+                await storage.save_artifact(task_id, step_id, "intervention",
+                                            json.dumps(data, ensure_ascii=False), "json")
     except Exception:
         pass
 
@@ -2260,13 +3322,31 @@ async def intervene_step(payload: dict):
     try:
         _iv_task = await _get_storage().get_task(task_id, include_hidden=True)
         _is_single = bool(_iv_task and _iv_task.get("mode") == "single")
+        _is_sa_step = bool(_iv_task and _iv_task.get("mode") == "superagent"
+                           and step_id == "superagent")
         if intervention_type == "stop":
-            if _is_single:
+            if _is_sa_step:
+                await orch.abort_superagent(task_id)
+            elif _is_single:
                 await orch.abort(task_id)
             else:
                 await sm.stop_step(task_id, step_id)
                 await orch.abort(task_id)
         elif intervention_type == "force_inject":
+            if _is_sa_step:
+                _sa_step = next((s for s in (_iv_task or {}).get("steps", [])
+                                 if s.get("step_id") == "superagent"), None)
+                if _sa_step and _sa_step.get("status") in ("completed", "skipped", "stopped"):
+                    await orch.abort_superagent(task_id)
+                    await sm.reset_step_for_continuation(task_id, step_id, "强制介入续做")
+                else:
+                    await orch.abort_superagent(task_id)
+                await sm.handle_step_intervention(task_id, step_id, "send", message)
+                await _publish_user_message(task_id, step_id, message, client_msg_id)
+                orch._wake_superagent(task_id)
+                await orch.start_task(task_id)
+                return {"status": "ok", "intervention_type": intervention_type,
+                        "step_id": step_id}
             _ftask = await _get_storage().get_task(task_id, include_hidden=True)
             _fstep = next((s for s in (_ftask or {}).get("steps", [])
                            if s.get("step_id") == step_id), None) if _ftask else None
@@ -2297,6 +3377,17 @@ async def intervene_step(payload: dict):
                     await sm.reset_step_for_continuation(task_id, step_id, "用户消息续接")
                 await sm.handle_step_intervention(task_id, step_id, "send", message)
                 await _publish_user_message(task_id, step_id, message, client_msg_id)
+                await orch.start_task(task_id)
+            elif _is_sa_step:
+                cur_status = step.get("status") if step else None
+                if cur_status in ("completed", "skipped", "stopped"):
+                    await orch.abort_superagent(task_id)
+                    await sm.reset_step_for_continuation(task_id, step_id, "用户消息续接")
+                if (_iv_task or {}).get("status") == "completed":
+                    await sm._resume_after_intervention(task_id)
+                await sm.handle_step_intervention(task_id, step_id, "send", message)
+                await _publish_user_message(task_id, step_id, message, client_msg_id)
+                orch._wake_superagent(task_id)
                 await orch.start_task(task_id)
             elif step and is_hidden_step(step):
                 cur_status = step.get("status")
@@ -2348,6 +3439,10 @@ async def monitor_control(payload: dict):
     sm = _get_state_machine()
     orch = _get_orchestrator()
     storage = _get_storage()
+    _mc_task = await storage.get_task(task_id)
+    if _mc_task and _mc_task.get("mode") == "superagent":
+        raise _state_error(ValueError(
+            "SuperAgent 模式无 Monitor 实例，请在 SuperAgent 对话页发消息/停止"))
     try:
         if action == "stop":
             step_id = payload.get("step_id") or None
@@ -2395,6 +3490,38 @@ async def intervene_flow(payload: dict):
     if _if_task and _if_task.get("mode") == "single":
         raise _state_error(ValueError(
             "单步骤对话无流程编排，请先切换为多步骤流程（或直接在聊天中发消息）"))
+    if _if_task and _if_task.get("mode") == "superagent":
+        from .brain.orchestrator import SUPERAGENT_STEP_ID
+        _sa_msg = str(reason or "").strip()
+        if not _sa_msg:
+            raise _state_error(ValueError("流程介入消息不能为空"))
+        try:
+            _sa_task_h = await storage.get_task(task_id, include_hidden=True)
+            _sa_row = next(
+                (s for s in (_sa_task_h or {}).get("steps", [])
+                 if s.get("step_id") == SUPERAGENT_STEP_ID), None)
+            if _if_task.get("status") == "completed":
+                await orch.abort_superagent(task_id)
+                if _sa_row and _sa_row.get("status") in ("completed", "skipped", "stopped"):
+                    await sm.reset_step_for_continuation(
+                        task_id, SUPERAGENT_STEP_ID, "用户流程级介入续接")
+                await sm._resume_after_intervention(task_id)
+            elif _sa_row and _sa_row.get("status") in ("completed", "skipped", "stopped"):
+                await orch.abort_superagent(task_id)
+                await sm.reset_step_for_continuation(
+                    task_id, SUPERAGENT_STEP_ID, "用户流程级介入续接")
+            if mode == "immediate":
+                await orch.abort_superagent(task_id)
+            await sm.handle_step_intervention(
+                task_id, SUPERAGENT_STEP_ID, "send", _sa_msg)
+            await _publish_user_message(task_id, SUPERAGENT_STEP_ID, _sa_msg,
+                                        payload.get("clientMsgId") or None)
+            orch._wake_superagent(task_id)
+            await orch.start_task(task_id)
+        except ValueError as e:
+            raise _state_error(e)
+        return {"status": "queued", "task_id": task_id, "reason": _sa_msg,
+                "mode": mode, "routed_to": "superagent"}
     try:
         if mode == "rebuild":
             if not step_id:
@@ -2541,10 +3668,40 @@ async def _monitor_global_assets(storage: Any, task_id: str, focus_step_id: str,
     parts.append("")
 
     if focus_step_id:
-        conv = await storage.get_conversation(task_id, focus_step_id)
-        if conv:
-            title = (step_map.get(focus_step_id) or {}).get("title", "")
-            parts.append(f"## 触发步骤 {focus_step_id}: {title} 对话详情（本轮审查焦点）")
+        def _pw_list(s: dict) -> list:
+            pw = s.get("parallel_with")
+            if isinstance(pw, str):
+                parsed = None
+                for cand in (pw, pw.replace("\\", "")):
+                    try:
+                        parsed = json.loads(cand)
+                        break
+                    except (ValueError, TypeError):
+                        continue
+                pw = parsed if isinstance(parsed, list) else \
+                    [p.strip() for p in pw.split(",") if p.strip()]
+            return list(pw or [])
+
+        focus_step = step_map.get(focus_step_id) or {}
+        group_ids = [focus_step_id]
+        for s in steps:
+            if s.get("step_id") == focus_step_id:
+                continue
+            if focus_step_id in _pw_list(s):
+                group_ids.append(s.get("step_id", ""))
+        for p in _pw_list(focus_step):
+            if p and p not in group_ids:
+                group_ids.append(p)
+        is_group = len(group_ids) > 1
+        for _gid in group_ids:
+            conv = await storage.get_conversation(task_id, _gid)
+            if not conv:
+                continue
+            title = (step_map.get(_gid) or {}).get("title", "")
+            if is_group:
+                parts.append(f"## 并行组成员 {_gid}: {title} 对话详情（整组审查）")
+            else:
+                parts.append(f"## 触发步骤 {focus_step_id}: {title} 对话详情（本轮审查焦点）")
             head = conv[:5]
             tail = conv[-20:] if len(conv) > 25 else []
             for m in head + [m for m in tail if m not in head]:
@@ -2556,6 +3713,41 @@ async def _monitor_global_assets(storage: Any, task_id: str, focus_step_id: str,
                 else:
                     parts.append(f"[{role}]: {content}")
             parts.append("")
+
+    try:
+        _pr_art = await storage.get_artifact(task_id, "_flow", "planned_routes")
+        _pr = (json.loads(_pr_art["content"])
+               if _pr_art and _pr_art.get("content") else None)
+    except Exception:  # noqa: BLE001
+        _pr = None
+    if isinstance(_pr, dict) and _pr.get("plan_step") and _pr.get("files"):
+        _batch_art = await storage.get_artifact(task_id, "_flow", "planner_batch")
+        _batch = (json.loads(_batch_art["content"])
+                  if _batch_art and _batch_art.get("content") else {})
+        _active = (_batch.get(str(_pr.get("plan_step"))) or {}) \
+            if isinstance(_batch, dict) else {}
+        _active_ids = set(_active.get("ids") or [])
+        try:
+            from .step_context import get_step_temp_dir as _gstd
+            _rdir = os.path.join(_gstd(task_id, str(_pr["plan_step"])),
+                                 "artifacts")
+            _chosen = str(_active.get("file")
+                          or str((_pr.get("files") or [""])[0] or ""))
+            _rfull = os.path.join(_rdir, os.path.basename(_chosen))
+            if _chosen and os.path.isfile(_rfull):
+                with open(_rfull, "r", encoding="utf-8", errors="replace") as _f:
+                    _route_text = _f.read()
+                _status = ("已落库执行" if _active_ids
+                           else "已登记待 gate 审批（未落库）")
+                parts.append(
+                    f"## 当前执行路线（planner 规划，{_status}）\n"
+                    f"来源：方案文件 {_chosen}；各步骤 description 引用其负责的"
+                    " M-n 子集——审查按子集验收，skip/add 调整时必须保持 M-n "
+                    "覆盖完整（跳过步骤的 M-n 要有承接去处）：\n"
+                    + _route_text)
+                parts.append("")
+        except Exception:  # noqa: BLE001
+            pass
 
     pend = [s for s in steps
             if s.get("status") in ("pending", "stopped") and not is_hidden_step(s)]
@@ -3010,31 +4202,105 @@ async def put_config(payload: dict):
 
 
 @rest_app.post("/api/config/test-llm")
-async def test_llm():
+async def test_llm(payload: Optional[dict] = Body(None)):
     cfg = config.get_llm_config()
-    groups = [
-        ("light", cfg.get("light_base_url"), cfg.get("light_api_key"), cfg.get("light_model")),
-        ("power", cfg.get("power_base_url"), cfg.get("power_api_key"), cfg.get("power_model")),
-    ]
-    if config.light_route_enabled(cfg):
-        groups.append(("light(备用)", cfg.get("light_base_url2"),
-                       cfg.get("light_api_key2"), cfg.get("light_model2")))
-    for name, base_url, api_key, model in groups:
+    body = payload if isinstance(payload, dict) else {}
+    req_groups = body.get("groups")
+
+    if isinstance(req_groups, list) and req_groups:
+        _stored = {
+            "light": (cfg.get("light_base_url"), cfg.get("light_api_key"),
+                      cfg.get("light_model")),
+            "power": (cfg.get("power_base_url"), cfg.get("power_api_key"),
+                      cfg.get("power_model")),
+            "light2": (cfg.get("light_base_url2"), cfg.get("light_api_key2"),
+                       cfg.get("light_model2")),
+        }
+        groups = []
+        for g in req_groups:
+            if not isinstance(g, dict):
+                continue
+            key = str(g.get("key") or "").strip() or "light"
+            s_url, s_key, s_model = _stored.get(key, ("", "", ""))
+            base_url = str(g.get("baseUrl") or "").strip() or (s_url or "")
+            model = str(g.get("model") or "").strip() or (s_model or "")
+            api_key = str(g.get("apiKey") or "").strip() or (s_key or "")
+            name = str(g.get("name") or "").strip() or key
+            groups.append((name, base_url, api_key, model))
+        if not groups:
+            groups = [
+                ("light", cfg.get("light_base_url"), cfg.get("light_api_key"),
+                 cfg.get("light_model")),
+                ("power", cfg.get("power_base_url"), cfg.get("power_api_key"),
+                 cfg.get("power_model")),
+            ]
+    else:
+        groups = [
+            ("light", cfg.get("light_base_url"), cfg.get("light_api_key"),
+             cfg.get("light_model")),
+            ("power", cfg.get("power_base_url"), cfg.get("power_api_key"),
+             cfg.get("power_model")),
+        ]
+        if config.light_route_enabled(cfg):
+            groups.append(("light(备用)", cfg.get("light_base_url2"),
+                           cfg.get("light_api_key2"), cfg.get("light_model2")))
+
+    async def _test_one(name: str, base_url, api_key, model) -> dict:
         if not model:
-            return {"ok": False, "error": f"{name} 组模型未配置，请检查设置页", "model": model}
+            return {"name": name, "model": "", "ok": False,
+                    "error": f"{name} 组模型未配置，请检查设置页"}
         if not base_url or not api_key:
-            return {"ok": False, "error": f"{name} 组未配置 Base URL / API Key，请检查设置页", "model": model}
+            return {"name": name, "model": model, "ok": False,
+                    "error": f"{name} 组未配置 Base URL / API Key，请检查设置页"}
         try:
             client = LlmClient({"base_url": base_url, "api_key": api_key, "model": model})
-            async for _ in client.stream_chat(
-                [{"role": "user", "content": "ping"}], None, None
-            ):
-                pass
+            try:
+                async for _ in client.stream_chat(
+                    [{"role": "user", "content": "ping"}], None, None
+                ):
+                    pass
+            finally:
+                await client.close()
+            return {"name": name, "model": model, "ok": True}
         except LlmError as e:
-            return {"ok": False, "error": e.message, "model": model}
+            return {"name": name, "model": model, "ok": False, "error": e.message}
         except Exception as e:
-            return {"ok": False, "error": str(e)[:200], "model": model}
-    return {"ok": True}
+            return {"name": name, "model": model, "ok": False, "error": str(e)[:200]}
+
+    results = list(await asyncio.gather(*(_test_one(*g) for g in groups)))
+    first_fail = next((r for r in results if not r["ok"]), None)
+    return {
+        "ok": first_fail is None,
+        "results": results,
+        **({"error": first_fail["error"], "model": first_fail["model"]} if first_fail else {}),
+    }
+
+
+@rest_app.post("/api/llm/models")
+async def list_llm_models(payload: dict):
+    body = payload if isinstance(payload, dict) else {}
+    _GROUP_FIELDS = {"light": ("light_base_url", "light_api_key"),
+                     "power": ("power_base_url", "power_api_key"),
+                     "light2": ("light_base_url2", "light_api_key2")}
+    group = str(body.get("group") or "").strip()
+    if group not in _GROUP_FIELDS:
+        return {"ok": False, "error": f"未知模型组: {group or '(空)'}"}
+    cfg = config.get_llm_config()
+    url_field, key_field = _GROUP_FIELDS[group]
+    base_url = str(body.get("baseUrl") or "").strip() or str(cfg.get(url_field) or "").strip()
+    api_key = str(body.get("apiKey") or "").strip() or str(cfg.get(key_field) or "").strip()
+    if not base_url or not api_key:
+        return {"ok": False, "error": "Base URL / API Key 未填齐（已保存过 Key 可留空）"}
+    try:
+        client = LlmClient({"base_url": base_url, "api_key": api_key, "model": "list"})
+        try:
+            models = await asyncio.wait_for(client.list_models(), timeout=30.0)
+        finally:
+            await client.close()
+        return {"ok": True, "models": models}
+    except Exception as e:  # noqa: BLE001（网络/404/协议不支持等一律降级，不 500）
+        logger.info(f"[DC:REST] llm models list failed group={group}: {str(e)[:120]}")
+        return {"ok": False, "error": str(e)[:200]}
 
 
 @rest_app.post("/api/config/test-mcp")
@@ -3102,6 +4368,39 @@ async def stats_daily_tokens(days: str = "30"):
 
 
 
+async def _normalize_single_mode_tasks() -> dict:
+    storage = _get_storage()
+    sm = _get_state_machine()
+    stats = {"tasks_scanned": 0, "tasks_purged": 0, "steps_purged": 0,
+             "tasks_reactivated": 0, "chats_reset": 0}
+    tasks = await storage.list_tasks()
+    for t in tasks:
+        if t.get("mode") != "single":
+            continue
+        stats["tasks_scanned"] += 1
+        tid = t["id"]
+        full = await storage.get_task(tid, include_hidden=True) or {}
+        steps = full.get("steps", [])
+        tail_ids = [s["step_id"] for s in steps if s.get("step_id") != "chat"]
+        if tail_ids:
+            await storage.remove_steps(tid, tail_ids)
+            stats["steps_purged"] += len(tail_ids)
+            stats["tasks_purged"] += 1
+            logger.info(f"[DC:recover] single task {tid}: purged tail pollution {tail_ids}")
+        if full.get("status") == "completed":
+            await storage.update_task(tid, {"status": "active"})
+            stats["tasks_reactivated"] += 1
+            logger.info(f"[DC:recover] single task {tid}: completed → active "
+                        f"(message-driven steady state)")
+        chat = next((s for s in steps if s.get("step_id") == "chat"), None)
+        if chat and chat.get("status") == "active":
+            await sm.advance_step(tid, "chat", "pending")
+            stats["chats_reset"] += 1
+    if any(stats[k] for k in ("steps_purged", "tasks_reactivated", "chats_reset")):
+        logger.info(f"[DC:recover] single-mode normalization done: {stats}")
+    return stats
+
+
 async def _recover_stale_tasks() -> int:
     storage = _get_storage()
     sm = _get_state_machine()
@@ -3136,6 +4435,14 @@ async def _auto_resume_tasks() -> int:
         if t.get("status") != "active":
             continue
         if t.get("mode") == "single":
+            continue
+        if t.get("mode") == "superagent":
+            try:
+                await orch.start_task(t["id"])
+                resumed += 1
+                logger.info(f"[DC:recover] superagent task {t['id']} auto-resumed (runner)")
+            except Exception:
+                logger.exception(f"[DC:recover] superagent auto-resume failed for {t['id']}")
             continue
         steps = t.get("steps", [])
         if not steps:
@@ -3183,6 +4490,16 @@ async def _graceful_shutdown() -> None:
         except ValueError:
             pass
         logger.info(f"[DC:shutdown] task {task_id} stopped during graceful shutdown")
+
+    for sa_tid in list(orch._superagent_tasks.keys()):
+        try:
+            await orch.abort_superagent(sa_tid)
+        except Exception:  # noqa: BLE001
+            logger.exception(f"[DC:shutdown] abort superagent {sa_tid} failed")
+        try:
+            orch.cleanup_superagent(sa_tid)
+        except Exception:  # noqa: BLE001
+            logger.exception(f"[DC:shutdown] cleanup superagent {sa_tid} failed")
 
     try:
         await mcp_manager.close_all()

@@ -12,10 +12,11 @@ STEP_TYPE_ARCHITECT = "architect"
 STEP_TYPE_MONITOR = "monitor"
 STEP_TYPE_REVIEW = "review"
 STEP_TYPE_REPORT = "report"
+STEP_TYPE_SUPERAGENT = "superagent"
 STEP_TYPES = (STEP_TYPE_EXECUTOR, STEP_TYPE_GATE, STEP_TYPE_PLAN, STEP_TYPE_CODE_REVIEW,
               STEP_TYPE_PLAN_REVIEW, STEP_TYPE_REVERSE, STEP_TYPE_RESEARCHER,
               STEP_TYPE_REQUIREMENT, STEP_TYPE_ARCHITECT, STEP_TYPE_MONITOR,
-              STEP_TYPE_REVIEW, STEP_TYPE_REPORT)
+              STEP_TYPE_REVIEW, STEP_TYPE_REPORT, STEP_TYPE_SUPERAGENT)
 
 
 def is_virtual_step(step_id: str) -> bool:
@@ -35,7 +36,10 @@ STEP_PROMPT_MAP = {
 }
 
 
-_HIDDEN_STEP_TYPES = (STEP_TYPE_MONITOR, STEP_TYPE_REVIEW, STEP_TYPE_REPORT)
+_HIDDEN_STEP_TYPES = (STEP_TYPE_MONITOR, STEP_TYPE_REVIEW, STEP_TYPE_REPORT,
+                      STEP_TYPE_SUPERAGENT)
+
+SUPERAGENT_STEP_ID = "superagent"
 
 
 def is_hidden_step(step: dict) -> bool:
@@ -46,6 +50,8 @@ def is_hidden_step(step: dict) -> bool:
 
 
 def prompt_for_step(step_id: str, step_type: str) -> str:
+    if step_type == STEP_TYPE_SUPERAGENT:
+        return "super-agent"
     if step_type == STEP_TYPE_REVIEW:
         return "final-reviewer"
     if step_type == STEP_TYPE_REPORT:

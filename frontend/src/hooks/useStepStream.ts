@@ -38,7 +38,9 @@ export function useStepStream(
       onGateApprovalReady: (e) => handlersRef.current.onGateApprovalReady?.(e),
       onAskUser: (e) => handlersRef.current.onAskUser?.(e),
       onMessagesReset: (e) => handlersRef.current.onMessagesReset?.(e),
+      onMessagesTruncated: (e) => handlersRef.current.onMessagesTruncated?.(e),
       onReconnect: () => handlersRef.current.onReconnect?.(),
+      onAnyEvent: (command, ev) => handlersRef.current.onAnyEvent?.(command, ev),
     }
     const matchArg = matchRef.current ? (id: string) => matchRef.current!(id) : undefined
 

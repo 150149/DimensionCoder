@@ -11,6 +11,8 @@ export interface StepMetricsState {
   ttftSamples: number
   requests: number
   completion: number
+  roundFirstAt: number | null
+  roundComp: number
 }
 
 export interface StepStatsLike {
@@ -40,6 +42,8 @@ const EMPTY: StepMetricsState = {
   ttftSamples: 0,
   requests: 0,
   completion: 0,
+  roundFirstAt: null,
+  roundComp: 0,
 }
 
 export function useStepMetrics() {
@@ -54,26 +58,28 @@ export function useStepMetrics() {
     if (req.firstTokenAt == null) {
       req.firstTokenAt = now
       const reqStartedAt = req.reqStartedAt
-      if (reqStartedAt != null) {
-        setMetrics((m) => ({
-          ...m,
+      setMetrics((m) => ({
+        ...m,
+        roundFirstAt: now,
+        ...(reqStartedAt != null ? {
           ttftMs: (m.ttftTotalMs + now - reqStartedAt) / (m.ttftSamples + 1),
           ttftTotalMs: m.ttftTotalMs + now - reqStartedAt,
           ttftSamples: m.ttftSamples + 1,
-        }))
-      }
+        } : {}),
+      }))
     }
     req.lastChunkAt = now
   }, [])
 
   const accrueRoundComp = useCallback((chars: number) => {
     roundCompRef.current += Math.ceil(chars / 2)
+    setMetrics((m) => ({...m, roundComp: m.roundComp + Math.ceil(chars / 2)}))
   }, [])
 
   const resetStep = useCallback((at: number) => {
     metricRequestRef.current = {stepStartedAt: at, reqStartedAt: at, firstTokenAt: null, lastChunkAt: null}
     roundCompRef.current = 0
-    setMetrics((m) => ({...m, startedAt: m.startedAt ?? at, endedAt: null, baseAt: at}))
+    setMetrics((m) => ({...m, startedAt: m.startedAt ?? at, endedAt: null, baseAt: at, roundFirstAt: null, roundComp: 0}))
   }, [])
 
   const endRound = useCallback((at: number) => {
@@ -88,6 +94,8 @@ export function useStepMetrics() {
         runDurationMs: runMs,
         baseAt: runMs >= m.runDurationMs ? at : m.baseAt,
         requests: m.requests + 1,
+        roundFirstAt: null,
+        roundComp: 0,
       }
     })
     if (req) {
@@ -105,6 +113,9 @@ export function useStepMetrics() {
       req.lastChunkAt = null
     }
     roundCompRef.current = 0
+    setMetrics((m) => (m.roundFirstAt == null && m.roundComp === 0
+        ? m
+        : {...m, roundFirstAt: null, roundComp: 0}))
   }, [])
 
   const settleStep = useCallback((at: number) => {

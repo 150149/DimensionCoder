@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -72,6 +73,7 @@ DDL_STATEMENTS = [
         ttft_samples INTEGER DEFAULT 0,
         output_duration_ms INTEGER DEFAULT 0,
         run_duration_ms INTEGER DEFAULT 0,
+        msg_seq_watermark INTEGER,
         UNIQUE(task_id, step_id)
     )
     """,
@@ -132,6 +134,23 @@ DDL_STATEMENTS = [
         round_num INTEGER NOT NULL DEFAULT 0,
         entity_id TEXT,
         reasoning TEXT,
+        reasoning_signature TEXT,
+        created_at TEXT NOT NULL
+    )
+    """,
+
+    """
+    CREATE TABLE IF NOT EXISTS token_ledger (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL,
+        step_id TEXT NOT NULL,
+        step_type TEXT,
+        model TEXT,
+        tier TEXT,
+        prompt INTEGER NOT NULL DEFAULT 0,
+        cached INTEGER NOT NULL DEFAULT 0,
+        completion INTEGER NOT NULL DEFAULT 0,
+        source TEXT NOT NULL DEFAULT 'api_usage',
         created_at TEXT NOT NULL
     )
     """,
@@ -161,6 +180,8 @@ INDEX_STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_id)",
     "CREATE INDEX IF NOT EXISTS idx_sm_task_step_seq ON step_messages(task_id, step_id, seq)",
     "CREATE INDEX IF NOT EXISTS idx_sc_task_step_seq ON stream_chunks(task_id, step_id, seq)",
+    "CREATE INDEX IF NOT EXISTS idx_token_ledger_created ON token_ledger(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_token_ledger_task ON token_ledger(task_id, created_at)",
 ]
 
 
@@ -171,6 +192,14 @@ class SQLiteAdapter(StorageAdapter):
     def __init__(self, db_path: str = "./dimensioncoding.db"):
         self.db_path = db_path
         self._conn: Optional[sqlite3.Connection] = None
+        self._intervention_locks: dict = {}
+
+    def intervention_lock(self, task_id: str, step_id: str) -> asyncio.Lock:
+        key = f"{task_id}:{step_id}"
+        lock = self._intervention_locks.get(key)
+        if lock is None:
+            lock = self._intervention_locks[key] = asyncio.Lock()
+        return lock
 
     async def _get_conn(self) -> sqlite3.Connection:
         if self._conn is None:
@@ -191,6 +220,7 @@ class SQLiteAdapter(StorageAdapter):
             self._conn.execute(stmt)
         self._migrate_step_messages()
         self._migrate_task_steps_tokens()
+        self._migrate_task_steps_watermark()
         self._migrate_tasks_auto_approve()
         self._migrate_tasks_workspace_dir()
         self._migrate_tasks_mode()
@@ -199,6 +229,14 @@ class SQLiteAdapter(StorageAdapter):
         self._migrate_monitor_entities()
         self._migrate_monitor_unbind()
         self._conn.commit()
+
+    def _migrate_task_steps_watermark(self) -> None:
+        assert self._conn is not None
+        cols = {row[1] for row in
+                self._conn.execute("PRAGMA table_info(task_steps)").fetchall()}
+        if "msg_seq_watermark" not in cols:
+            self._conn.execute(
+                "ALTER TABLE task_steps ADD COLUMN msg_seq_watermark INTEGER")
 
     def _migrate_task_steps_tokens(self) -> None:
         assert self._conn is not None
@@ -348,7 +386,12 @@ class SQLiteAdapter(StorageAdapter):
         conn.execute("UPDATE task_steps SET type = 'report' WHERE step_id = 'report'")
 
         tasks = conn.execute("SELECT DISTINCT task_id FROM task_steps").fetchall()
-        for t in tasks:
+        tail_tasks = conn.execute(
+            "SELECT DISTINCT t.task_id FROM task_steps t "
+            "JOIN tasks ON tasks.id = t.task_id "
+            "WHERE COALESCE(tasks.mode, 'flow') NOT IN ('single', 'superagent')"
+        ).fetchall()
+        for t in tail_tasks:
             tid = t["task_id"]
             ids = {r["step_id"] for r in conn.execute(
                 "SELECT step_id FROM task_steps WHERE task_id = ?", (tid,)).fetchall()}
@@ -401,10 +444,10 @@ class SQLiteAdapter(StorageAdapter):
                         "WHERE task_id = ? AND step_id = ?",
                     ((i + 1) * 10, tid, sid))
 
-        conn.execute("DELETE FROM task_steps WHERE step_id LIKE '\_%' ESCAPE '\\'")
-        conn.execute("DELETE FROM step_messages WHERE step_id LIKE '\_%' ESCAPE '\\'")
+        conn.execute("DELETE FROM task_steps WHERE step_id LIKE '\\_%' ESCAPE '\\'")
+        conn.execute("DELETE FROM step_messages WHERE step_id LIKE '\\_%' ESCAPE '\\'")
         conn.execute(
-            "DELETE FROM artifacts WHERE step_id LIKE '\_%' ESCAPE '\\' "
+            "DELETE FROM artifacts WHERE step_id LIKE '\\_%' ESCAPE '\\' "
             "AND artifact_type = 'monitor_conversation'")
         conn.commit()
 
@@ -419,6 +462,9 @@ class SQLiteAdapter(StorageAdapter):
             self._conn.execute("ALTER TABLE step_messages ADD COLUMN entity_id TEXT")
         if "reasoning" not in cols:
             self._conn.execute("ALTER TABLE step_messages ADD COLUMN reasoning TEXT")
+        if "reasoning_signature" not in cols:
+            self._conn.execute(
+                "ALTER TABLE step_messages ADD COLUMN reasoning_signature TEXT")
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_sm_entity ON step_messages(task_id, step_id, entity_id)")
 
@@ -557,7 +603,7 @@ class SQLiteAdapter(StorageAdapter):
         for r in rows:
             d = self._row_to_dict(r)
             sid = d.get("step_id", "")
-            hidden = (d.get("type") in ("monitor", "review", "report")
+            hidden = (d.get("type") in ("monitor", "review", "report", "superagent")
                       or sid.startswith("_") or sid.startswith("monitor-")
                       or sid in ("review", "report"))
             if hidden and not include_hidden:
@@ -641,6 +687,10 @@ class SQLiteAdapter(StorageAdapter):
             "UPDATE task_steps SET status = ? WHERE task_id = ? AND step_id = ?",
             (status, task_id, step_id),
         )
+        conn.execute(
+            "UPDATE tasks SET updated_at = ? WHERE id = ?",
+            (self._now(), task_id),
+        )
         conn.commit()
 
     async def ensure_step(self, task_id: str, step_id: str, title: str = "",
@@ -662,7 +712,11 @@ class SQLiteAdapter(StorageAdapter):
 
     async def add_step_tokens(self, task_id: str, step_id: str,
                               prompt: int = 0, cached: int = 0, completion: int = 0,
-                              context_tokens: Optional[int] = None) -> None:
+                              context_tokens: Optional[int] = None,
+                              step_type: Optional[str] = None,
+                              model: Optional[str] = None,
+                              tier: Optional[str] = None,
+                              source: str = "api_usage") -> None:
         conn = await self._get_conn()
         row = conn.execute(
             "SELECT COALESCE(MAX(sort_order), 0) + 10 FROM task_steps WHERE task_id = ?",
@@ -685,6 +739,16 @@ class SQLiteAdapter(StorageAdapter):
             conn.execute(
                 "UPDATE task_steps SET context_tokens = ? WHERE task_id = ? AND step_id = ?",
                 (context_tokens, task_id, step_id),
+            )
+        if int(prompt or 0) or int(cached or 0) or int(completion or 0):
+            conn.execute(
+                """INSERT INTO token_ledger
+                   (task_id, step_id, step_type, model, tier,
+                    prompt, cached, completion, source, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (task_id, step_id, step_type, model, tier,
+                 int(prompt or 0), int(cached or 0), int(completion or 0),
+                 source, self._now()),
             )
         conn.commit()
 
@@ -721,7 +785,8 @@ class SQLiteAdapter(StorageAdapter):
         conn = await self._get_conn()
         row = conn.execute(
             "SELECT requests, ttft_total_ms, ttft_samples, output_duration_ms, "
-            "run_duration_ms, token_completion FROM task_steps "
+            "run_duration_ms, token_prompt, token_cached, token_completion, "
+            "context_tokens FROM task_steps "
             "WHERE task_id = ? AND step_id = ?",
             (task_id, step_id),
         ).fetchone()
@@ -734,6 +799,9 @@ class SQLiteAdapter(StorageAdapter):
             "output_duration_ms": row["output_duration_ms"] or 0,
             "run_duration_ms": row["run_duration_ms"] or 0,
             "token_completion": row["token_completion"] or 0,
+            "token_prompt": row["token_prompt"] or 0,
+            "token_cached": row["token_cached"] or 0,
+            "context_tokens": row["context_tokens"] or 0,
         }
 
     _VIRTUAL_ID_SQL = ("step_id LIKE 'monitor-%' OR step_id IN ('review','report') "
@@ -789,16 +857,13 @@ class SQLiteAdapter(StorageAdapter):
     async def get_daily_token_usage(self, days: int) -> list[dict]:
         conn = await self._get_conn()
         rows = conn.execute(
-            """SELECT date(COALESCE(
-                         (SELECT MAX(sm.created_at) FROM step_messages sm
-                           WHERE sm.task_id = ts.task_id AND sm.step_id = ts.step_id),
-                         tk.updated_at), 'localtime') AS day,
-                        SUM(COALESCE(ts.token_prompt, 0))     AS prompt,
-                        SUM(COALESCE(ts.token_cached, 0))     AS cached,
-                        SUM(COALESCE(ts.token_completion, 0)) AS completion
-                   FROM task_steps ts JOIN tasks tk ON tk.id = ts.task_id
-                  GROUP BY day
-                  ORDER BY day DESC LIMIT ?""",
+            """SELECT date(created_at, 'localtime') AS day,
+                      SUM(prompt)     AS prompt,
+                      SUM(cached)     AS cached,
+                      SUM(completion) AS completion
+                 FROM token_ledger
+                GROUP BY day
+                ORDER BY day DESC LIMIT ?""",
             (max(int(days), 1),),
         ).fetchall()
         return [
@@ -806,6 +871,35 @@ class SQLiteAdapter(StorageAdapter):
              "cached": r["cached"] or 0, "completion": r["completion"] or 0}
             for r in reversed(rows)
         ]
+
+    async def list_awaiting_answer_keys(self) -> set:
+        conn = await self._get_conn()
+        rows = conn.execute(
+            """SELECT a.task_id, a.step_id FROM artifacts a
+                 JOIN task_steps s
+                   ON s.task_id = a.task_id AND s.step_id = a.step_id
+                WHERE a.artifact_type = 'question'
+                  AND a.content NOT IN ('', 'null')
+                  AND s.status = 'active'""").fetchall()
+        return {(r["task_id"], r["step_id"]) for r in rows}
+
+    async def add_ledger_row(self, task_id: str, step_id: str, *,
+                             prompt: int = 0, cached: int = 0, completion: int = 0,
+                             step_type: Optional[str] = None,
+                             model: Optional[str] = None,
+                             tier: Optional[str] = None,
+                             source: str = "backfill",
+                             created_at: Optional[str] = None) -> None:
+        conn = await self._get_conn()
+        conn.execute(
+            """INSERT INTO token_ledger
+               (task_id, step_id, step_type, model, tier,
+                prompt, cached, completion, source, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (task_id, step_id, step_type, model, tier,
+             int(prompt or 0), int(cached or 0), int(completion or 0),
+             source, created_at or self._now()))
+        conn.commit()
 
     async def add_steps(self, task_id: str, steps: list[dict],
                         after_step_id: Optional[str] = None) -> None:
@@ -916,6 +1010,10 @@ class SQLiteAdapter(StorageAdapter):
         )
         conn.execute(
             f"DELETE FROM artifacts WHERE task_id = ? AND step_id IN ({placeholders})",
+            [task_id] + step_ids,
+        )
+        conn.execute(
+            f"DELETE FROM stream_chunks WHERE task_id = ? AND step_id IN ({placeholders})",
             [task_id] + step_ids,
         )
         conn.commit()
@@ -1114,11 +1212,16 @@ class SQLiteAdapter(StorageAdapter):
                 (task_id, step_id),
             ).fetchone()
             next_seq = (row[0] if row[0] is not None else -1) + 1
+            wm = conn.execute(
+                "SELECT msg_seq_watermark FROM task_steps WHERE task_id = ? AND step_id = ?",
+                (task_id, step_id)).fetchone()
+            if wm and wm[0] is not None and wm[0] + 1 > next_seq:
+                next_seq = wm[0] + 1
         else:
             next_seq = seq
         conn.execute(
-            """INSERT INTO step_messages (task_id, step_id, seq, role, content, tool_call_id, tool_calls, tool_name, tool_input, tool_output, round_num, entity_id, reasoning, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO step_messages (task_id, step_id, seq, role, content, tool_call_id, tool_calls, tool_name, tool_input, tool_output, round_num, entity_id, reasoning, reasoning_signature, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 task_id, step_id, next_seq,
                 message.get("role", ""),
@@ -1131,6 +1234,7 @@ class SQLiteAdapter(StorageAdapter):
                 message.get("round_num", 0),
                 entity_id,
                 str(message.get("reasoning") or "")[:_REASONING_MAX_CHARS] or None,
+                str(message.get("reasoning_signature") or "")[:_REASONING_MAX_CHARS] or None,
                 now,
             ),
         )
@@ -1146,6 +1250,11 @@ class SQLiteAdapter(StorageAdapter):
             (task_id, step_id),
         ).fetchone()
         next_seq = (row[0] if row[0] is not None else -1) + 1
+        wm = conn.execute(
+            "SELECT msg_seq_watermark FROM task_steps WHERE task_id = ? AND step_id = ?",
+            (task_id, step_id)).fetchone()
+        if wm and wm[0] is not None and wm[0] + 1 > next_seq:
+            next_seq = wm[0] + 1
         new_seqs: list = []
         for s in seqs:
             conn.execute(
@@ -1297,6 +1406,37 @@ class SQLiteAdapter(StorageAdapter):
         conn.execute("DELETE FROM stream_chunks WHERE task_id = ? AND step_id = ?", (task_id, step_id))
         conn.commit()
 
+    async def update_step_message_content(self, task_id: str, step_id: str,
+                                          seq: int, content: str) -> bool:
+        conn = await self._get_conn()
+        cur = conn.execute(
+            "UPDATE step_messages SET content = ? WHERE task_id = ? AND step_id = ? AND seq = ?",
+            (content, task_id, step_id, seq))
+        conn.commit()
+        return bool(cur.rowcount and cur.rowcount > 0)
+
+    async def truncate_step_messages_after(self, task_id: str, step_id: str,
+                                           keep_seq: int) -> int:
+        conn = await self._get_conn()
+        row = conn.execute(
+            "SELECT COALESCE(MAX(seq), -1) FROM step_messages WHERE task_id = ? AND step_id = ?",
+            (task_id, step_id)).fetchone()
+        high = row[0] if row[0] is not None else -1
+        cur = conn.execute(
+            "DELETE FROM step_messages WHERE task_id = ? AND step_id = ? AND seq > ?",
+            (task_id, step_id, keep_seq))
+        removed = cur.rowcount or 0
+        conn.execute("DELETE FROM stream_chunks WHERE task_id = ? AND step_id = ?",
+                     (task_id, step_id))
+        if high > keep_seq:
+            conn.execute(
+                "UPDATE task_steps SET msg_seq_watermark = "
+                "MAX(COALESCE(msg_seq_watermark, 0), ?) "
+                "WHERE task_id = ? AND step_id = ?",
+                (high, task_id, step_id))
+        conn.commit()
+        return removed
+
 
     async def export_step_conversation(self, task_id: str, step_id: str, target_dir: str) -> str:
         import os
@@ -1305,7 +1445,8 @@ class SQLiteAdapter(StorageAdapter):
         if not msgs:
             return ""
         os.makedirs(target_dir, exist_ok=True)
-        msgs = [{k: v for k, v in m.items() if k != "reasoning"} for m in msgs]
+        msgs = [{k: v for k, v in m.items()
+                 if k not in ("reasoning", "reasoning_signature")} for m in msgs]
         path = os.path.join(target_dir, "conversation.json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump(msgs, f, ensure_ascii=False, indent=2)

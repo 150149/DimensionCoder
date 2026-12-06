@@ -4,6 +4,7 @@ import {
   type LlmErrorEvent,
   type MessagesConfirmedEvent,
   type MessagesResetEvent,
+  type MessagesTruncatedEvent,
   type RetryProgressEvent,
   type RoundAbortedEvent,
   type SseEvent,
@@ -41,6 +42,7 @@ export interface StepStreamHandlers {
   onRetryProgress?: (e: RetryProgressEvent) => void
   onRetryClear?: () => void
   onRoundAborted?: (e: RoundAbortedEvent) => void
+  onMessagesTruncated?: (e: MessagesTruncatedEvent) => void
   onThinkingChunk?: (e: ThinkingChunkEvent) => void
   onMessagesConfirmed?: (e: MessagesConfirmedEvent) => void
   onTaskUpdated?: (e: TaskUpdatedEvent) => void
@@ -51,6 +53,7 @@ export interface StepStreamHandlers {
   onAskUser?: (e: AskUserEvent) => void
   onMessagesReset?: (e: MessagesResetEvent) => void
   onReconnect?: () => void
+  onAnyEvent?: (command: string, ev: SseEvent) => void
 }
 
 export interface ConnectOpts {
@@ -67,6 +70,7 @@ export interface StepStream {
 }
 
 const RECONNECT_DELAY_MS = 3000
+export const REPLAY_FLUSH_MS = 80
 export const WATCHDOG_CONFIG = {intervalMs: 10_000, timeoutMs: 45_000}
 const GLOBAL_COMMANDS = new Set(['llmError', 'taskUpdated', 'stepStatus'])
 
@@ -112,6 +116,8 @@ export function createStepStream(
       handlers.onRetryClear?.()
     }
 
+    handlers.onAnyEvent?.(ev.command, ev)
+
     switch (ev.command) {
       case 'stepStart':
         handlers.onStepStart?.(ev)
@@ -125,6 +131,9 @@ export function createStepStream(
         break
       case 'roundAborted':
         handlers.onRoundAborted?.(ev as RoundAbortedEvent)
+        break
+      case 'messagesTruncated':
+        handlers.onMessagesTruncated?.(ev as MessagesTruncatedEvent)
         break
       case 'streamEnd':
         handlers.onStreamEnd?.(ev)
@@ -177,6 +186,36 @@ export function createStepStream(
     }
   }
 
+  let replayBatch: SseEvent[] = []
+  let replayFlushTimer: number | null = null
+
+  function dispatchEvent(ev: SseEvent): void {
+    if (activeStepId == null) {
+      pendingEvents.push(ev)
+      return
+    }
+    const evStepId = (ev as { stepId?: string }).stepId
+    if (evStepId != null && !GLOBAL_COMMANDS.has(ev.command) && !stepMatches(evStepId)) return
+
+    process(ev)
+  }
+
+  function flushReplayBatch(): void {
+    if (replayFlushTimer != null) {
+      window.clearTimeout(replayFlushTimer)
+      replayFlushTimer = null
+    }
+    if (replayBatch.length === 0) return
+    const batch = replayBatch
+    replayBatch = []
+    for (const ev of batch) {
+      try {
+        dispatchEvent(ev)
+      } catch {
+      }
+    }
+  }
+
   function handleEvent(ev: SseEvent): void {
     if (ev.command === 'heartbeat') {
       lastEventAt = Date.now()
@@ -185,15 +224,16 @@ export function createStepStream(
     lastSeqRef.set(taskId, ev.seq)
     lastEventAt = Date.now()
 
-    if (activeStepId == null) {
-      pendingEvents.push(ev)
+    if (ev.replay === true) {
+      replayBatch.push(ev)
+      if (replayFlushTimer == null) {
+        replayFlushTimer = window.setTimeout(flushReplayBatch, REPLAY_FLUSH_MS)
+      }
       return
     }
+    flushReplayBatch()
 
-    const evStepId = (ev as { stepId?: string }).stepId
-    if (evStepId != null && !GLOBAL_COMMANDS.has(ev.command) && !stepMatches(evStepId)) return
-
-    process(ev)
+    dispatchEvent(ev)
   }
 
   function connect(lastSeq?: number, opts?: ConnectOpts): void {
@@ -240,6 +280,11 @@ export function createStepStream(
 
   function close(): void {
     closed = true
+    if (replayFlushTimer != null) {
+      window.clearTimeout(replayFlushTimer)
+      replayFlushTimer = null
+    }
+    replayBatch = []
     if (reconnectTimer != null) {
       window.clearTimeout(reconnectTimer)
       reconnectTimer = null
@@ -263,6 +308,10 @@ export function createStepStream(
       if (evStepId != null && !GLOBAL_COMMANDS.has(ev.command) && !stepMatches(evStepId)) continue
       process(ev)
     }
+  }
+
+  if (typeof window !== 'undefined') {
+    window.__flushReplay = flushReplayBatch
   }
 
   return {connect, close, setActiveStep}
@@ -313,4 +362,10 @@ export function createPlanStream(channel: string, handlers: PlanStreamHandlers):
   }
 
   return {connect, close}
+}
+
+declare global {
+  interface Window {
+    __flushReplay?: () => void
+  }
 }

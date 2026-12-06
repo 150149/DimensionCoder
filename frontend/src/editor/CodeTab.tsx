@@ -105,7 +105,7 @@ export default function CodeTab({
   const closeQuickOpen = useCallback(() => setQuickOpen(false), [])
 
   return (
-      <div className="code-tab">
+      <div className="code-tab fade-in">
         {mobile ? (
             path && mobileOpen ? (
                 <Suspense fallback="加载编辑器...">

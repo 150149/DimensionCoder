@@ -5,18 +5,21 @@ import {api} from '../api/client'
 import type {LlmErrorEvent, Message, StepStats} from '../api/types'
 import ChatMessage from '../components/ChatMessage'
 import ConfirmDialog from '../components/ConfirmDialog'
-import ErrorToast from '../components/ErrorToast'
+import ToastShell from '../components/motion/ToastShell'
 import InterveneBar from '../components/InterveneBar'
 import ToolCard from '../components/ToolCard'
 import {ContextMeter, TokenDetails, TokenMetrics} from '../components/TokenUsageBar'
 import {Icon} from '../components/icons'
 import {useMessageStore} from '../hooks/useMessageStore'
+import {useRevealOwner} from '../hooks/useRevealOwner'
 import {useConfirmedViews} from '../hooks/useConfirmedViews'
 import {useToolExpanded} from '../hooks/useToolExpanded'
 import {useStepStream} from '../hooks/useStepStream'
 import {useStepMetrics} from '../hooks/useStepMetrics'
 import {useChatAutoScroll} from '../hooks/useChatAutoScroll'
+import ScrollDiag from '../components/ScrollDiag'
 import {useChatWindow} from '../hooks/useChatWindow'
+import SmoothText from '../components/SmoothText'
 import {compressResultText} from '../utils/compressResult'
 
 interface MonitorDetailProps {
@@ -78,6 +81,17 @@ export default function MonitorDetail({taskId, stepId}: MonitorDetailProps) {
     const storeRef = useRef(store)
     storeRef.current = store
 
+    const reveal = useRevealOwner({
+        streamKeyFor: (kind, key) => kind === 'text'
+            ? `${taskId}/${instId}/text`
+            : `tool-input/${key}`,
+        getMsg: (key) => storeRef.current.messages.find((m) => m.state === 'pending' && (m.entityId ?? m.key) === key),
+    })
+    const {
+        noteContent: noteReveal, confirmHit: revealConfirmHit, clearThinkingOwner,
+        reset: resetReveal, releaseBridge, dropHit: revealDropHit, primeReplay
+    } = reveal
+
     useEffect(() => {
         let alive = true
         api
@@ -138,10 +152,13 @@ export default function MonitorDetail({taskId, stepId}: MonitorDetailProps) {
         return `${m.seq ?? 'x'}:${(m.content?.length ?? 0) + (m.output?.length ?? 0)
         + (typeof m.input === 'string' ? m.input.length : 0)}`
     }, [confirmedMsgs])
-    const thinkingText = [...pendingMsgs].reverse().find((m) => m.kind === 'thinking')?.content ?? ''
-    const streamText = [...pendingMsgs].reverse().find((m) => m.kind === 'text')?.content ?? ''
+    const thinkingPending = [...pendingMsgs].reverse().find((m) => m.kind === 'thinking')
+    const thinkingText = thinkingPending?.content ?? ''
+    const textPending = [...pendingMsgs].reverse().find((m) => m.kind === 'text')
+    const streamText = textPending?.content ?? ''
     const contentRef = useRef<HTMLDivElement>(null)
     const [autoScrollOn, setAutoScrollOn] = useState(true)
+    const [toolRoundActive, setToolRoundActive] = useState(false)
     const monitorRunning = streaming || instStatus === 'active'
     const [msgTruncated, setMsgTruncated] = useState(false)
     const [msgTotal, setMsgTotal] = useState<number | null>(null)
@@ -160,7 +177,8 @@ export default function MonitorDetail({taskId, stepId}: MonitorDetailProps) {
             .finally(() => setLoadingMore(false))
     }, [taskId, instId, loadingMore])
     const restMsgs = confirmedMsgs.filter((m) => m.role !== 'system'
-        && !(m.role === 'assistant' && !(m.content ?? '').trim()))
+        && !(m.role === 'assistant' && !(m.content ?? '').trim())
+        && !(reveal.bridge?.seq != null && m.seq === reveal.bridge.seq))
     const {from, atHead, expand, showJump, setShowJump, jumpToBottom} = useChatWindow({
         scrollRef: contentRef,
         count: restMsgs.length,
@@ -177,17 +195,25 @@ export default function MonitorDetail({taskId, stepId}: MonitorDetailProps) {
             confirmedTailSig,
             toolExpandedSig,
         ],
-        autoScrollOn && monitorRunning,
+        autoScrollOn && (monitorRunning || toolRoundActive),
         setShowJump,
+        {userLockOn: autoScrollOn},
     )
+    const {pinToBottom, nudgeFollow, wakeScroll} = autoScroll
+    const prevFromRef = useRef(0)
+    useEffect(() => store.subscribe(() => wakeScroll('store')), [store.subscribe, wakeScroll])
+    useEffect(() => {
+        if (prevFromRef.current === from) return
+        prevFromRef.current = from
+        wakeScroll('window')
+    }, [from, wakeScroll])
     const initialScrolledRef = useRef(false)
     useEffect(() => {
         if (!initialLoading && !initialScrolledRef.current) {
             initialScrolledRef.current = true
-            const el = contentRef.current
-            if (el) el.scrollTop = el.scrollHeight
+            pinToBottom()
         }
-    }, [initialLoading])
+    }, [initialLoading, pinToBottom])
 
 
     const loadConv = useCallback((): Promise<Message[] | null> => {
@@ -204,6 +230,7 @@ export default function MonitorDetail({taskId, stepId}: MonitorDetailProps) {
             setInstStatus(instLive)
             if (instLive && instLive !== 'active') {
                 setStreaming(false)
+                setToolRoundActive(false)
             }
             setMonitorSaved(instLive === 'completed')
             if (live) {
@@ -231,6 +258,7 @@ export default function MonitorDetail({taskId, stepId}: MonitorDetailProps) {
         const first = mountedInstRef.current === null
         mountedInstRef.current = instId
         setStreaming(false)
+        setToolRoundActive(false)
         store.clearPending()
         store.reset()
         setLlmError(null)
@@ -240,6 +268,7 @@ export default function MonitorDetail({taskId, stepId}: MonitorDetailProps) {
         setMsgTruncated(false)
         setMsgTotal(null)
         setRetryProgress(null)
+        resetReveal()
         initialScrolledRef.current = false
         resetAll()
         loadConv()
@@ -259,15 +288,20 @@ export default function MonitorDetail({taskId, stepId}: MonitorDetailProps) {
                 sampleFirstChunk()
                 accrueRoundComp(e.chunk.length)
                 store.upsertPending({entityId: e.entityId ?? 'live-text', role: 'assistant', kind: 'text', append: e.chunk})
+                noteReveal('text', e.entityId ?? 'live-text')
+                if (e.replay) primeReplay('text', e.entityId ?? 'live-text')
             },
             onThinkingChunk: (e) => {
                 noteActivity()
                 sampleFirstChunk()
                 accrueRoundComp(e.chunk.length)
                 store.upsertPending({entityId: e.entityId ?? 'live-thinking', role: 'assistant', kind: 'thinking', append: e.chunk})
+                noteReveal('thinking', e.entityId ?? 'live-thinking')
+                if (e.replay) primeReplay('thinking', e.entityId ?? 'live-thinking')
             },
             onStreamEnd: () => {
                 setStreaming(false)
+                setToolRoundActive(false)
                 endRound(Date.now())
                 void loadConv()
                 setTimeout(() => {
@@ -277,18 +311,32 @@ export default function MonitorDetail({taskId, stepId}: MonitorDetailProps) {
             onToolStart: (e) => {
                 noteActivity()
                 storeRef.current.clearPending('thinking')
-                storeRef.current.upsertPending({entityId: e.entityId ?? e.callId, role: 'tool', kind: 'tool', toolName: e.toolName, input: e.input, status: 'streaming'})
+                clearThinkingOwner()
+                storeRef.current.upsertPending({
+                    entityId: e.entityId ?? e.callId,
+                    role: 'tool',
+                    kind: 'tool',
+                    toolName: e.toolName,
+                    input: e.input,
+                    status: 'streaming',
+                    roundUid: e.roundUid
+                })
+                if (e.toolName !== 'dcflow_ask_user') noteReveal('tool-input', e.entityId ?? e.callId)
+                if (e.replay && e.toolName !== 'dcflow_ask_user') primeReplay('tool-input', e.entityId ?? e.callId)
             },
             onToolParam: (e) => {
                 noteActivity()
                 accrueRoundComp(e.delta.length)
-                store.upsertPending({entityId: e.entityId ?? e.callId, role: 'tool', kind: 'tool', inputAppend: e.delta})
+                store.upsertPending({entityId: e.entityId ?? e.callId, role: 'tool', kind: 'tool', inputAppend: e.delta, roundUid: e.roundUid})
+                noteReveal('tool-input', e.entityId ?? e.callId)
+                if (e.replay) primeReplay('tool-input', e.entityId ?? e.callId)
             },
             onToolResult: (e) => {
-                store.upsertPending({entityId: e.entityId ?? e.callId, role: 'tool', kind: 'tool', output: e.output, status: 'done'})
+                store.upsertPending({entityId: e.entityId ?? e.callId, role: 'tool', kind: 'tool', output: e.output, status: 'done', roundUid: e.roundUid})
                 noteActivity()
             },
             onToolExecuting: () => {
+                setToolRoundActive(true)
                 settleRound()
                 noteActivity()
             },
@@ -299,15 +347,19 @@ export default function MonitorDetail({taskId, stepId}: MonitorDetailProps) {
                 })
             },
             onMessagesConfirmed: (e) => {
+                revealConfirmHit(e.items)
                 store.confirm(e.items)
             },
             onMessagesReset: () => {
                 store.reset()
+                resetReveal()
                 void loadConv()
             },
             onStepStart: () => {
                 setStreaming(true)
+                setToolRoundActive(false)
                 store.clearPending()
+                resetReveal()
                 resetStep(Date.now())
             },
             onReconnect: () => {
@@ -321,6 +373,11 @@ export default function MonitorDetail({taskId, stepId}: MonitorDetailProps) {
                 setMonitorStats((prev) => ({...prev, [instId]: e.stats}))
                 mergeBackend(e.stats)
                 noteActivity()
+                setStepTokens((prev) => ({
+                    prompt: e.stats.token_prompt ?? prev?.prompt ?? 0,
+                    cached: e.stats.token_cached ?? prev?.cached ?? 0,
+                    completion: e.stats.token_completion ?? prev?.completion ?? 0,
+                }))
             },
             onStepStatus: (e) => {
                 if (e.stepId !== instId) return
@@ -331,13 +388,16 @@ export default function MonitorDetail({taskId, stepId}: MonitorDetailProps) {
             onRoundAborted: (e) => {
                 if (e.roundUid) storeRef.current.dropPending(e.roundUid)
                 for (const cid of e.toolCallIds ?? []) storeRef.current.dropPending(cid)
+                revealDropHit([e.roundUid, ...(e.toolCallIds ?? [])])
             },
             onLlmError: (e) => {
                 setLlmError(e)
                 setToast(e.message || 'LLM 错误')
                 setStreaming(false)
+                setToolRoundActive(false)
                 void loadConv()
             },
+            onAnyEvent: (command) => wakeScroll(command),
         },
         matchStep,
         () => storeRef.current.lastSeq,
@@ -470,7 +530,7 @@ export default function MonitorDetail({taskId, stepId}: MonitorDetailProps) {
                     返回
                 </a>
                 <div className="step-header">
-            <span className="monitor-title">Monitor 思考过程 — {title}</span>
+                    <span className="monitor-title">Monitor 思考过程 — {title}</span>
                     <span className="monitor-badge">Monitor Agent</span>
                 </div>
                 {(!monitorSaved && (instStatus === 'stopped' ||
@@ -512,7 +572,8 @@ export default function MonitorDetail({taskId, stepId}: MonitorDetailProps) {
                         return (
                             <Fragment key={m.seq != null ? m.seq : i}>
                                 <ChatMessage msg={m} onToggleTool={toggleTool} expandedTools={toolExpanded}
-                                             autoScroll={autoScrollOn && monitorRunning}/>
+                                             autoScroll={autoScrollOn}
+                                             onAutoExpandScroll={nudgeFollow}/>
                                 {decision && (
                                     <div className="decision-card">
                                         <div className="dc-label">Monitor 决策: {decision.action}</div>
@@ -536,19 +597,21 @@ export default function MonitorDetail({taskId, stepId}: MonitorDetailProps) {
                         </div>
                     ))}
                     {liveCards.map((m) => (
-                        <div className="ai-tool-inline" key={m.key}>
+                        <div className="ai-tool-inline fade-in" key={m.key}>
                             <ToolCard callId={m.entityId ?? m.key} toolName={m.toolName ?? ''}
                                       input={m.input} output={m.output}
                                       status={m.status === 'done' ? 'done' : 'running'}
                                       defaultExpanded={toolExpanded.has(m.entityId ?? m.key)}
-                                      autoScroll={autoScrollOn && monitorRunning}
-                                      onToggle={() => toggleTool(m.entityId ?? m.key)}/>
+                                      revealInput={reveal.isOwner('tool-input', m.entityId ?? m.key)}
+                                      autoScroll={autoScrollOn}
+                                      onToggle={() => toggleTool(m.entityId ?? m.key)}
+                                      onAutoExpandScroll={nudgeFollow}/>
                         </div>
                     ))}
                     {retryProgress != null && (
                         <div className="retry-progress">
                             <Icon name="refresh" size={13} gap={8}/>
-                            请求被限流，正在重试 ({retryProgress.count}/{retryProgress.total})...
+                            正在自动重试 ({retryProgress.count}/{retryProgress.total})...
                         </div>
                     )}
                     {llmError && (
@@ -579,34 +642,58 @@ export default function MonitorDetail({taskId, stepId}: MonitorDetailProps) {
                         </div>
                     )}
                     {thinkingText && (
-                <div className="ai-thinking-inline">
-                  <div className="think-box">
-                    <div className="think-body" style={{display: 'block'}}>
-                      <div className="ai-text">
-                        {thinkingText}
-                        <span className="stream-cursor"/>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-            )}
-            {streaming && (
-                <div className="ai-block">
-                  <div className="ai-text">
-                    {streamText ? (
-                        <>
-                            {streamText}
-                            <span className="stream-cursor"/>
-                        </>
-                    ) : thinkingText ? null : (
-                        <span className="loading-text">
+                        <div className="ai-thinking-inline fade-in">
+                            <div className="think-box">
+                                <div className="think-body" style={{display: 'block'}}>
+                                    <div className="ai-text">
+                                        {reveal.isOwner('thinking', thinkingPending?.entityId ?? thinkingPending?.key ?? '') ? (
+                                            <SmoothText text={thinkingText} active={streaming}
+                                                        streamKey={`${taskId}/${instId}/think`}
+                                                        onReveal={nudgeFollow}/>
+                                        ) : thinkingText}
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+                    {(streaming || reveal.owner?.kind === 'text') && (
+                        <div className="ai-block fade-in">
+                            <div className="ai-text">
+                                {streamText ? (
+                                    reveal.isOwner('text', textPending?.entityId ?? textPending?.key ?? '') ? (
+                                        <SmoothText text={streamText} active={streaming}
+                                                    streamKey={`${taskId}/${instId}/text`}
+                                                    onReveal={nudgeFollow}/>
+                                    ) : <Markdown>{streamText}</Markdown>
+                                ) : thinkingText ? null : (
+                                    <span className="loading-text">
                     <span className="loading-spinner"/>
                     Monitor 正在思考...
                   </span>
+                                )}
+                            </div>
+                        </div>
                     )}
-                  </div>
-                </div>
-            )}
+                    {reveal.bridge && reveal.bridge.kind === 'text' && (
+                        <div className="ai-block fade-in">
+                            <div className="ai-text">
+                                <SmoothText text={reveal.bridge.text} active={false} resume
+                                            streamKey={reveal.bridge.streamKey}
+                                            onDrained={releaseBridge} onReveal={nudgeFollow}/>
+                            </div>
+                        </div>
+                    )}
+                    {reveal.bridge && reveal.bridge.kind !== 'text' && (
+                        <div className="ai-tool-inline">
+                            <ToolCard callId={reveal.bridge.key} toolName={reveal.bridge.toolName ?? ''}
+                                      input={reveal.bridge.input}
+                                      status="done" defaultExpanded
+                                      resumeReveal={{input: reveal.bridge.kind === 'tool-input'}}
+                                      onDrained={releaseBridge}
+                                      autoScroll={autoScrollOn}
+                                      onAutoExpandScroll={nudgeFollow}/>
+                        </div>
+                    )}
                     {initialLoading ? (
                         <div className="chat-status">加载中...</div>
                     ) : confirmedMsgs.length === 0 && !streaming ? (
@@ -622,6 +709,7 @@ export default function MonitorDetail({taskId, stepId}: MonitorDetailProps) {
                         <Icon name="chevronDown" size={16} gap={0}/>
                     </button>
                 )}
+                <ScrollDiag/>
             </div>
             <div className="step-footer">
                 <ContextMeter windowSize={contextWindow} prompt={stepTokens?.prompt ?? 0}/>
@@ -632,16 +720,16 @@ export default function MonitorDetail({taskId, stepId}: MonitorDetailProps) {
                     onStop={instStatus === 'active' || streaming ? handleStop : undefined}
                     onCompress={handleCompress}
                     running={instStatus === 'active' || streaming}
-              busy={busy}
-              autoScroll={autoScrollOn}
-              onToggleAutoScroll={() => setAutoScrollOn((v) => !v)}
-          />
-          <TokenDetails
-              prompt={stepTokens?.prompt ?? 0}
-              cached={stepTokens?.cached ?? 0}
-              completion={stepTokens?.completion ?? 0}
-              cost={(stepTokens ? (Math.max(0, stepTokens.prompt - stepTokens.cached) * powerPrices.in
-                  + stepTokens.cached * powerPrices.cached
+                    busy={busy}
+                    autoScroll={autoScrollOn}
+                    onToggleAutoScroll={() => setAutoScrollOn((v) => !v)}
+                />
+                <TokenDetails
+                    prompt={stepTokens?.prompt ?? 0}
+                    cached={stepTokens?.cached ?? 0}
+                    completion={stepTokens?.completion ?? 0}
+                    cost={(stepTokens ? (Math.max(0, stepTokens.prompt - stepTokens.cached) * powerPrices.in
+                        + stepTokens.cached * powerPrices.cached
                   + stepTokens.completion * powerPrices.out) / 1e6 : 0)}
               trailing={
                 (() => {
@@ -661,24 +749,24 @@ export default function MonitorDetail({taskId, stepId}: MonitorDetailProps) {
                             outputDurationMs={Math.max(metrics.outputDurationMs, st?.output_duration_ms ?? 0)}
                             requestCount={Math.max(metrics.requests, st?.requests ?? 0)}
                             completion={Math.max(metrics.completion, stepTokens?.completion ?? 0)}
-                            roundFirstAt={live ? (metricRequestRef.current?.firstTokenAt ?? null) : null}
-                            roundComp={live ? roundCompRef.current : 0}
+                            roundFirstAt={live ? metrics.roundFirstAt : null}
+                            roundComp={live ? metrics.roundComp : 0}
                         />
                     )
                 })()
               }
-          />
-        </div>
-        <ConfirmDialog
-            open={rebuildOpen}
-            title="重新执行当前 Monitor 步骤？"
-            description="当前 monitor 步骤已完成，发送后将清理后续步骤的消息和产出，并重新执行当前 monitor 步骤。"
-            rows={[]}
-            confirmText="确认发送并重跑"
-            onConfirm={handleRebuildConfirm}
-            onCancel={() => setRebuildOpen(false)}
-        />
-        {toast && <ErrorToast message={toast} onClose={() => setToast('')}/>}
-      </>
+                />
+            </div>
+            <ConfirmDialog
+                open={rebuildOpen}
+                title="重新执行当前 Monitor 步骤？"
+                description="当前 monitor 步骤已完成，发送后将清理后续步骤的消息和产出，并重新执行当前 monitor 步骤。"
+                rows={[]}
+                confirmText="确认发送并重跑"
+                onConfirm={handleRebuildConfirm}
+                onCancel={() => setRebuildOpen(false)}
+            />
+            <ToastShell message={toast} onClose={() => setToast('')} duration={3000}/>
+        </>
   )
 }

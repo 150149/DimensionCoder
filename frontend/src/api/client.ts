@@ -7,6 +7,10 @@ import type {
   FsFile,
   FsTree,
   GateDoc,
+  GateRoute,
+  LlmModelsResult,
+  LlmTestGroupInput,
+  LlmTestGroupResult,
   McpServerConfig,
   McpTestResult,
   Message,
@@ -73,12 +77,13 @@ export const api = {
   listTasks(): Promise<TaskOverview> {
     return request<TaskOverview>('/api/tasks')
   },
-  createTask(description: string, extra?: { workspace_dir?: string; mode?: 'flow' | 'single' }): Promise<CreateTaskResult> {
+  createTask(description: string, extra?: { workspace_dir?: string; mode?: 'flow' | 'superagent' | 'single' }): Promise<CreateTaskResult> {
     return request<CreateTaskResult>('/api/task', json('POST', {description, ...(extra ?? {})}))
   },
-  switchToFlow(taskId: string): Promise<{ status: string; task_id: string }> {
-    return request<{ status: string; task_id: string }>(
-        `/api/task/${encodeURIComponent(taskId)}/switch-to-flow`, json('POST'))
+  switchToFlow(taskId: string, targetMode: 'flow' | 'superagent' = 'flow'): Promise<{ status: string; task_id: string; mode?: string }> {
+    return request<{ status: string; task_id: string; mode?: string }>(
+        `/api/task/${encodeURIComponent(taskId)}/switch-to-flow`,
+        json('POST', {target_mode: targetMode}))
   },
   startTask(taskId: string): Promise<{ status: string }> {
     return request<{ status: string }>(`/api/task/${encodeURIComponent(taskId)}/start`, json('POST'))
@@ -136,6 +141,10 @@ export const api = {
     const q = new URLSearchParams({task_id: taskId, step_id: stepId})
     return request<GateDoc>(`/api/gate/doc?${q.toString()}`)
   },
+  getGateRoute(taskId: string, stepId: string): Promise<GateRoute> {
+    const q = new URLSearchParams({task_id: taskId, step_id: stepId})
+    return request<GateRoute>(`/api/gate/route?${q.toString()}`)
+  },
   stepIntervene(taskId: string, stepId: string, mode: 'send' | 'force_inject' | 'stop', content: string,
                 clientMsgId?: string): Promise<unknown> {
     return request<unknown>('/api/intervene/step', json('POST', {task_id: taskId, step_id: stepId, intervention_type: mode, message: content, clientMsgId}))
@@ -152,6 +161,18 @@ export const api = {
   resumeStep(taskId: string, stepId: string): Promise<unknown> {
     return request<unknown>('/api/step/resume', json('POST', {task_id: taskId, step_id: stepId}))
   },
+  continueStep(taskId: string, stepId: string): Promise<{ status: string }> {
+    return request<{ status: string }>('/api/step/continue',
+        json('POST', {task_id: taskId, step_id: stepId}))
+  },
+  editStepMessage(taskId: string, stepId: string, seq: number, content: string,
+                  entityId?: string): Promise<unknown> {
+    return request<unknown>('/api/step/message/edit',
+        json('POST', {
+          task_id: taskId, step_id: stepId, seq, content,
+          entityId: entityId ?? undefined
+        }))
+  },
   compressStep(taskId: string, stepId: string): Promise<CompressResult> {
     return request('/api/step/compress', json('POST', {task_id: taskId, step_id: stepId}))
   },
@@ -161,8 +182,12 @@ export const api = {
   saveConfig(cfg: Partial<ConfigSave>): Promise<{ status: string }> {
     return request<{ status: string }>('/api/config', json('PUT', cfg))
   },
-  testLlm(): Promise<{ ok: boolean; error?: string; model?: string }> {
-    return request<{ ok: boolean; error?: string; model?: string }>('/api/config/test-llm', json('POST'))
+  testLlm(payload?: { groups: LlmTestGroupInput[] }): Promise<{ ok: boolean; error?: string; model?: string; results?: LlmTestGroupResult[] }> {
+    return request<{ ok: boolean; error?: string; model?: string; results?: LlmTestGroupResult[] }>(
+        '/api/config/test-llm', json('POST', payload ?? {}))
+  },
+  fetchLlmModels(payload: { group: 'light' | 'power' | 'light2'; baseUrl?: string; apiKey?: string }): Promise<LlmModelsResult> {
+    return request<LlmModelsResult>('/api/llm/models', json('POST', payload))
   },
   getDailyTokens(days = 30): Promise<DailyTokenUsage> {
     return request<DailyTokenUsage>(`/api/stats/daily-tokens?days=${days}`)

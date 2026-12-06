@@ -1,42 +1,54 @@
 import {Fragment, useCallback, useEffect, useMemo, useRef, useState} from 'react'
-import {useNavigate} from 'react-router-dom'
+import {Navigate, useNavigate} from 'react-router-dom'
 import {api} from '../api/client'
 import type {
   GateApproval,
   GateDoc,
+  GateRoute,
   LlmErrorEvent,
   Message,
   StepData,
   StepLive,
+  StepStartEvent,
+  StepStatsUpdatedEvent,
   StepStatusEvent,
+  StepTokensUpdatedEvent,
   StreamChunkEvent,
+  StreamEndEvent,
   TaskSummary,
   TaskUpdatedEvent,
   ThinkingChunkEvent,
   ToolCallParamEvent,
   ToolCallResultEvent,
   ToolCallStartEvent,
+  ToolExecutingEvent,
   UserMessageEvent,
 } from '../api/types'
 import ChatMessage from '../components/ChatMessage'
 import CodeDiagram from '../components/CodeDiagram'
 import {Markdown} from '../components/Markdown'
 import ConfirmDialog, {type ConfirmRow} from '../components/ConfirmDialog'
-import ErrorToast from '../components/ErrorToast'
+import ToastShell from '../components/motion/ToastShell'
+import ModalShell from '../components/motion/ModalShell'
 import InterveneBar from '../components/InterveneBar'
 import ProgressRail from '../components/ProgressRail'
 import ToolCard from '../components/ToolCard'
+import SmoothText from '../components/SmoothText'
 import {ContextMeter, TokenDetails, TokenMetrics} from '../components/TokenUsageBar'
 import {Icon} from '../components/icons'
 import {useMessageStore} from '../hooks/useMessageStore'
+import {useRevealOwner} from '../hooks/useRevealOwner'
 import {useConfirmedViews} from '../hooks/useConfirmedViews'
 import {useToolExpanded} from '../hooks/useToolExpanded'
 import {useStepStream} from '../hooks/useStepStream'
 import {useStepMetrics} from '../hooks/useStepMetrics'
 import {useChatAutoScroll} from '../hooks/useChatAutoScroll'
+import ScrollDiag from '../components/ScrollDiag'
 import {useChatWindow} from '../hooks/useChatWindow'
-import {extractAskUserPackage, extractDecisionPackage, parseDecisionPackage, toGateApproval,} from '../utils/decisionPkg'
+import {extractMsgPackages, parseDecisionPackage, toGateApproval,} from '../utils/decisionPkg'
+import AskUserCard from '../components/AskUserCard'
 import {compressResultText} from '../utils/compressResult'
+import {buildFlowNodes} from '../utils/flowNodes'
 import CodeTab from '../editor/CodeTab'
 
 interface StepDetailProps {
@@ -68,6 +80,7 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
   const [data, setData] = useState<StepData | null>(null)
   const [task, setTask] = useState<TaskSummary | null>(null)
   const [streaming, setStreaming] = useState(false)
+  const [toolRoundActive, setToolRoundActive] = useState(false)
   const {
     metrics, metricRequestRef, roundCompRef, sampleFirstChunk, accrueRoundComp,
     resetStep, endRound, settleRound, settleStep, mergeBackend, resetAll, noteActivity,
@@ -75,6 +88,7 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
   const localMsgIdRef = useRef(0)
   const toolExecutingRef = useRef(false)
   const stepStatusRef = useRef('')
+  const initialScrolledRef = useRef(false)
   const [llmError, setLlmError] = useState<LlmErrorEvent | null>(null)
   const [retryProgress, setRetryProgress] = useState<{ count: number, total: number } | null>(null)
   const [busy, setBusy] = useState(false)
@@ -83,9 +97,30 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
   const store = useMessageStore()
   const storeRef = useRef(store)
   storeRef.current = store
+  const wakeScrollRef = useRef<(reason?: string) => void>(() => {
+  })
+
+  const reveal = useRevealOwner({
+    streamKeyFor: (kind, key) => kind === 'text'
+        ? `${taskId}/${stepId}/text/${key}`
+        : `tool-input/${key}`,
+    getMsg: (key) => storeRef.current.messages.find((m) => m.state === 'pending' && (m.entityId ?? m.key) === key),
+  })
+  const {
+    noteContent: noteReveal, confirmHit: revealConfirmHit, clearThinkingOwner,
+    reset: resetReveal, releaseBridge, dropHit: revealDropHit, restoreFromLive, primeReplay
+  } = reveal
+
+  const snapshotSeqRef = useRef(0)
+  const dropReplay = useCallback(
+      (e: { replay?: boolean; seq: number }) =>
+          e.replay === true && e.seq <= snapshotSeqRef.current,
+      [],
+  )
 
   const absorbLive = useCallback((l: StepLive | null | undefined) => {
     if (!l) return
+    snapshotSeqRef.current = Math.max(snapshotSeqRef.current, l.seq ?? 0)
     setStreaming(l.streaming === true)
     const up = storeRef.current.upsertPending
     const rid = l.roundUid ?? 'live'
@@ -94,7 +129,8 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
     for (const t of l.tools ?? []) {
       up({entityId: t.callId, kind: 'tool', role: 'tool', toolName: t.name, input: t.input, output: t.output ?? undefined, status: t.status, roundUid: l.roundUid ?? undefined})
     }
-  }, [])
+    restoreFromLive(l)
+  }, [restoreFromLive])
 
   const [view, setView] = useState<'chat' | 'code'>('chat')
   const [editorDirty, setEditorDirty] = useState(false)
@@ -115,6 +151,8 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
   const [approvalReady, setApprovalReady] = useState<GateApproval | null>(null)
   const [gateDoc, setGateDoc] = useState<GateDoc | null>(null)
   const [gateDocLoading, setGateDocLoading] = useState(false)
+  const [gateRoute, setGateRoute] = useState<{ stepId: string; data: GateRoute } | null>(null)
+  const [routeTab, setRouteTab] = useState('')
   const gateDocMsg = useMemo<Message | null>(
       () => (gateDoc?.content ? {role: 'assistant', content: gateDoc.content} : null),
       [gateDoc?.content])
@@ -293,15 +331,90 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
     stepStatusRef.current = curStepStatus
     if (!prev || prev === curStepStatus) return
     if (curStepStatus === 'pending' || curStepStatus === 'active') return
+    setToolRoundActive(false)
     const t = setTimeout(() => {
       void finalizeStep()
     }, 1500)
     return () => clearTimeout(t)
   }, [curStepStatus, finalizeStep])
 
+  const [editingSeq, setEditingSeq] = useState<number | null>(null)
+  const [editBusy, setEditBusy] = useState(false)
+  const handleEditStart = useCallback((seq: number) => setEditingSeq(seq), [])
+  const handleEditEnd = useCallback((seq: number) => {
+    setEditingSeq((cur) => (cur === seq ? null : cur))
+  }, [])
+  const canEditMsg = useCallback(
+      (m: { role: string }) =>
+          m.role === 'user'
+          && ['active', 'stopped'].includes(curStepStatus),
+      [curStepStatus])
+  const handleEditMessage = useCallback(async (seq: number, content: string, entityId?: string) => {
+    setEditBusy(true)
+    try {
+      await api.editStepMessage(taskId, stepId, seq, content, entityId)
+      setEditingSeq(null)
+      storeRef.current.reset()
+      initialScrolledRef.current = false
+      resetReveal()
+      setStreaming(false)
+      setAskUserEvt(null)
+      await loadStep()
+      loadMeta()
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : '编辑失败，请稍后重试')
+      throw err
+    } finally {
+      setEditBusy(false)
+    }
+  }, [taskId, stepId, loadStep, loadMeta, resetReveal])
+
   useEffect(() => {
     loadMeta()
   }, [loadMeta])
+
+  const handleStepTokensUpdated = useCallback((e: StepTokensUpdatedEvent) => {
+    const ctx = e.contextTokens
+    if (ctx == null) return
+    setTask((prev) => (prev ? {
+      ...prev,
+      steps: prev.steps?.map((s) =>
+          s.step_id === e.stepId ? {...s, context_tokens: ctx} : s),
+    } : prev))
+    if (e.stepId === stepId) {
+      setData((prev) => prev && prev.step
+          ? {...prev, step: {...prev.step, context_tokens: ctx}}
+          : prev)
+    }
+  }, [stepId])
+
+  const handleStepStatsUpdated = useCallback((e: StepStatsUpdatedEvent) => {
+    mergeBackend(e.stats)
+    noteActivity()
+    const st = e.stats
+    setTask((prev) => (prev ? {
+      ...prev,
+      steps: prev.steps?.map((s) => (s.step_id === e.stepId ? {
+        ...s,
+        token_prompt: st.token_prompt ?? s.token_prompt,
+        token_cached: st.token_cached ?? s.token_cached,
+        token_completion: st.token_completion ?? s.token_completion,
+        context_tokens: st.context_tokens ?? s.context_tokens,
+      } : s)),
+    } : prev))
+    if (e.stepId === stepId) {
+      setData((prev) => prev && prev.step ? {
+        ...prev,
+        step: {
+          ...prev.step,
+          token_prompt: st.token_prompt ?? prev.step.token_prompt,
+          token_cached: st.token_cached ?? prev.step.token_cached,
+          token_completion: st.token_completion ?? prev.step.token_completion,
+          context_tokens: st.context_tokens ?? prev.step.context_tokens,
+        },
+      } : prev)
+    }
+  }, [stepId, mergeBackend, noteActivity])
 
   const handleTaskUpdated = useCallback((e: TaskUpdatedEvent) => {
     setTask((prev) => {
@@ -334,39 +447,48 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
   }, [])
 
 
-
   const handleChunk = useCallback((e: StreamChunkEvent) => {
+    if (dropReplay(e)) return
     noteActivity()
     sampleFirstChunk()
     accrueRoundComp(e.chunk.length)
     storeRef.current.upsertPending({entityId: e.entityId ?? 'live-text', kind: 'text', role: 'assistant', append: e.chunk})
-  }, [sampleFirstChunk, accrueRoundComp, noteActivity])
+    noteReveal('text', e.entityId ?? 'live-text')
+    if (e.replay) primeReplay('text', e.entityId ?? 'live-text')
+  }, [sampleFirstChunk, accrueRoundComp, noteActivity, noteReveal, primeReplay])
 
-  const handleStepStart = useCallback(() => {
+  const handleStepStart = useCallback((e: StepStartEvent) => {
+    if (dropReplay(e)) return
     setStreaming(true)
     const at = Date.now()
     resetStep(at)
     setLlmError(null)
+    setToolRoundActive(false)
     storeRef.current.clearPending()
+    resetReveal()
     setApprovalReady(null)
     setGateDoc(null)
     toolExecutingRef.current = false
-  }, [resetStep])
+  }, [resetStep, resetReveal])
 
 
-  const handleStreamEnd = useCallback(() => {
+  const handleStreamEnd = useCallback((e: StreamEndEvent) => {
+    if (dropReplay(e)) return
     setStreaming(false)
     const at = Date.now()
     endRound(at)
+    setToolRoundActive(false)
     storeRef.current.clearPending('thinking')
+    clearThinkingOwner()
     toolExecutingRef.current = false
     void loadMeta()
     setTimeout(() => {
       void finalizeStep()
     }, 1500)
-  }, [endRound, loadMeta, finalizeStep])
+  }, [endRound, loadMeta, finalizeStep, clearThinkingOwner])
 
   const handleUserMessage = useCallback((e: UserMessageEvent) => {
+    if (dropReplay(e)) return
     const st = storeRef.current
     const local = st.messages.find(
         (m) => m.state === 'pending' && m.role === 'user' && m.status === 'streaming' && m.content === e.message,
@@ -383,57 +505,80 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
 
   const handleThinkingChunk = useCallback(
       (e: ThinkingChunkEvent) => {
+        if (dropReplay(e)) return
         noteActivity()
         if (toolExecutingRef.current) return
         sampleFirstChunk()
         accrueRoundComp(e.chunk.length)
         storeRef.current.upsertPending({entityId: e.entityId ?? 'live-thinking', kind: 'thinking', role: 'assistant', append: e.chunk})
+        noteReveal('thinking', e.entityId ?? 'live-thinking')
+        if (e.replay) primeReplay('thinking', e.entityId ?? 'live-thinking')
       },
-      [sampleFirstChunk, accrueRoundComp, noteActivity],
+      [sampleFirstChunk, accrueRoundComp, noteActivity, noteReveal, primeReplay],
   )
 
   const handleToolStart = useCallback(
       (e: ToolCallStartEvent) => {
+        if (dropReplay(e)) return
         noteActivity()
-        storeRef.current.upsertPending({entityId: e.entityId ?? e.callId, kind: 'tool', role: 'tool', toolName: e.toolName, input: e.input, status: 'streaming'})
+        storeRef.current.upsertPending({
+          entityId: e.entityId ?? e.callId,
+          kind: 'tool',
+          role: 'tool',
+          toolName: e.toolName,
+          input: e.input,
+          status: 'streaming',
+          roundUid: e.roundUid
+        })
+        if (e.toolName !== 'dcflow_ask_user') noteReveal('tool-input', e.entityId ?? e.callId)
+        if (e.replay && e.toolName !== 'dcflow_ask_user') primeReplay('tool-input', e.entityId ?? e.callId)
       },
-      [noteActivity],
+      [noteActivity, noteReveal, primeReplay],
   )
 
   const handleToolParam = useCallback(
       (e: ToolCallParamEvent) => {
+        if (dropReplay(e)) return
         noteActivity()
-        storeRef.current.upsertPending({entityId: e.entityId ?? e.callId, kind: 'tool', role: 'tool', inputAppend: e.delta})
+        storeRef.current.upsertPending({entityId: e.entityId ?? e.callId, kind: 'tool', role: 'tool', inputAppend: e.delta, roundUid: e.roundUid})
         accrueRoundComp(e.delta.length)
+        noteReveal('tool-input', e.entityId ?? e.callId)
+        if (e.replay) primeReplay('tool-input', e.entityId ?? e.callId)
       },
-      [accrueRoundComp, noteActivity],
+      [accrueRoundComp, noteActivity, noteReveal, primeReplay],
   )
 
-  const handleToolExecuting = useCallback(() => {
+  const handleToolExecuting = useCallback((e: ToolExecutingEvent) => {
+    if (dropReplay(e)) return
     setStreaming(false)
+    setToolRoundActive(true)
     storeRef.current.clearPending('thinking')
+    clearThinkingOwner()
     toolExecutingRef.current = true
     settleRound()
     noteActivity()
-  }, [settleRound, noteActivity])
+  }, [settleRound, noteActivity, clearThinkingOwner])
 
   const handleToolResult = useCallback(
       (e: ToolCallResultEvent) => {
-        storeRef.current.upsertPending({entityId: e.entityId ?? e.callId, kind: 'tool', role: 'tool', output: e.output, status: 'done'})
+        if (dropReplay(e)) return
+        storeRef.current.upsertPending({entityId: e.entityId ?? e.callId, kind: 'tool', role: 'tool', output: e.output, status: 'done', roundUid: e.roundUid})
         setStreaming(true)
         toolExecutingRef.current = false
         const req = metricRequestRef.current
         if (req) req.reqStartedAt = Date.now()
         noteActivity()
       },
-      [noteActivity],
+      [noteActivity, noteReveal],
   )
 
   const handleLlmError = useCallback(
       (e: LlmErrorEvent) => {
+        if (dropReplay(e)) return
         if (e.stepId === stepId) setLlmError(e)
         setToast(e.message || 'LLM 错误')
         setStreaming(false)
+        setToolRoundActive(false)
         settleStep(Date.now())
       },
       [stepId, settleStep],
@@ -469,20 +614,34 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
     onRoundAborted: (e) => {
       if (e.roundUid) storeRef.current.dropPending(e.roundUid)
       for (const cid of e.toolCallIds ?? []) storeRef.current.dropPending(cid)
+      revealDropHit([e.roundUid, ...(e.toolCallIds ?? [])])
     },
     onTaskUpdated: handleTaskUpdated,
     onStepStatus: handleStepStatus,
-    onStepStatsUpdated: (e) => {
-      mergeBackend(e.stats)
-      noteActivity()
-    },
+    onStepTokensUpdated: handleStepTokensUpdated,
+    onStepStatsUpdated: handleStepStatsUpdated,
     onGateApprovalReady: (e) => setApprovalReady(e.approval),
     onAskUser: (e) => setAskUserEvt({
       question: e.question, options: e.options, callId: e.callId
     }),
-    onMessagesConfirmed: (e) => storeRef.current.confirm(e.items),
+    onMessagesConfirmed: (e) => {
+      revealConfirmHit(e.items)
+      storeRef.current.confirm(e.items)
+    },
     onMessagesReset: () => {
       storeRef.current.reset()
+      initialScrolledRef.current = false
+      resetReveal()
+      setEditingSeq(null)
+      void loadStep()
+    },
+    onMessagesTruncated: () => {
+      storeRef.current.reset()
+      initialScrolledRef.current = false
+      resetReveal()
+      setEditingSeq(null)
+      setStreaming(false)
+      setToolRoundActive(false)
       void loadStep()
     },
     onReconnect: () => {
@@ -490,6 +649,7 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
       if (stepStatusRef.current === 'active') void loadStep()
       else void finalizeStep()
     },
+    onAnyEvent: (command) => wakeScrollRef.current(command),
   }, undefined, () => storeRef.current.lastSeq)
 
   const [confirmReset, setConfirmReset] = useState(false)
@@ -504,12 +664,14 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
           await api.stepIntervene(taskId, stepId, mode, content, isMsg ? localId : undefined)
           if (mode === 'stop') {
             setStreaming(false)
+            setToolRoundActive(false)
           }
         } catch (err) {
           if (isMsg) storeRef.current.dropPending(localId)
           const msg = err instanceof Error ? err.message : ''
           if (mode === 'stop' && /cannot stop|not active/i.test(msg)) {
             setStreaming(false)
+            setToolRoundActive(false)
             void loadMeta()
             setToast('该步骤已停止或未在运行，已刷新状态')
           } else {
@@ -632,11 +794,13 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
   const sentBubbles = useMemo(() => pendingMsgs.filter((m) => m.role === 'user'), [pendingMsgs])
   const {set: toolExpanded, sig: toolExpandedSig} = useToolExpanded(allMsgs, expandedTools)
   const contentRef = useRef<HTMLDivElement>(null)
+  const prevFromRef = useRef(0)
   const [autoScrollOn, setAutoScrollOn] = useState(true)
   const stepRunning = curStepStatus === 'active'
       || (streaming && !['stopped', 'completed', 'skipped'].includes(curStepStatus))
   const restMsgs = confirmedMsgs.filter((m) => m.role !== 'system'
-      && !(m.role === 'assistant' && !(m.content ?? '').trim()))
+      && !(m.role === 'assistant' && !(m.content ?? '').trim())
+      && !(reveal.bridge?.seq != null && m.seq === reveal.bridge.seq))
   const {from, atHead, expand, showJump, setShowJump, jumpToBottom} = useChatWindow({
     scrollRef: contentRef,
     count: restMsgs.length,
@@ -659,20 +823,28 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
         retryProgress,
         streaming,
       ],
-      autoScrollOn && stepRunning,
+      autoScrollOn && (stepRunning || toolRoundActive),
       setShowJump,
+      {userLockOn: autoScrollOn},
   )
-  const initialScrolledRef = useRef(false)
+  const {pinToBottom, nudgeFollow, wakeScroll} = autoScroll
+  wakeScrollRef.current = wakeScroll
+  useEffect(() => store.subscribe(() => wakeScroll('store')), [store.subscribe, wakeScroll])
+  useEffect(() => {
+    if (prevFromRef.current === from) return
+    prevFromRef.current = from
+    wakeScroll('window')
+  }, [from, wakeScroll])
   useEffect(() => {
     if (data && !initialScrolledRef.current) {
       initialScrolledRef.current = true
-      const el = contentRef.current
-      if (el) el.scrollTop = el.scrollHeight
+      pinToBottom()
     }
-  }, [data])
+  }, [data, pinToBottom])
 
   useEffect(() => {
     setStreaming(false)
+    setToolRoundActive(false)
     store.reset()
     setExpandedTools(new Set())
     setLlmError(null)
@@ -687,6 +859,7 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
     setChoiceNote('')
     setAskSelected(null)
     setAskAnswer('')
+    resetReveal()
     setApprovalReady(null)
     setGateDoc(null)
     setGateDocLoading(false)
@@ -735,6 +908,38 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
       cancelled = true
     }
   }, [_gateStep, approval, taskId, stepId]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!_gateStep) {
+      setGateRoute(null)
+      setRouteTab('')
+      return
+    }
+    if (gateRoute?.stepId === stepId) return
+    let cancelled = false
+    api.getGateRoute(taskId, stepId)
+        .then((r) => {
+          if (!cancelled && r) {
+            setGateRoute({stepId, data: r})
+            setRouteTab(r.file || '')
+          }
+        })
+        .catch(() => {
+        })
+    return () => {
+      cancelled = true
+    }
+  }, [_gateStep, gateRoute, taskId, stepId]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (selectedOpt == null || !gateRoute?.data.routes?.length) return
+    const optText = String(approval?.options?.[selectedOpt]?.option ?? '')
+    const m = optText.match(/方案([A-Za-z])/)
+    if (!m) return
+    const want = `方案${m[1]}`
+    const hit = gateRoute.data.routes.find((r) => r.file.startsWith(want))
+    if (hit) setRouteTab(hit.file)
+  }, [selectedOpt, approval, gateRoute]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const askPending = askUserEvt != null
   const handleAskSubmit = useCallback(async () => {
@@ -810,6 +1015,10 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
       ? {role: 'system' as const, content: sysPromptText, seq: systemMsg?.seq ?? 0}
       : null
 
+  if (stepId === 'superagent') {
+    return <Navigate to={`/task/${taskId}/superagent`} replace/>
+  }
+
   return (
       <>
         <div className="top-bar top-bar-rail">
@@ -860,7 +1069,7 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
         {view === 'chat' && (
             <>
               <div
-                  className="content-area"
+                  className="content-area fade-in"
                   ref={contentRef}
               >
                 <div className="step-header">{step?.title ?? stepId}</div>
@@ -899,25 +1108,25 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
                       </div>
                   )}
                   {restMsgs.slice(from).map((m, i) => {
-                    const ap = m.role === 'assistant' ? extractAskUserPackage(m.content ?? '') : null
-                    if (ap) {
+                    const pk = extractMsgPackages(m)
+                    if (pk.askMsg) {
                       return (
                           <ChatMessage
                               key={m.seq != null ? m.seq : i}
-                              msg={{...m, content: ap.before + ap.after}}
+                              msg={pk.askMsg}
                               onToggleTool={toggleTool}
                               expandedTools={expandedTools}
                           />
                       )
                     }
-                    const dp = m.role === 'assistant' ? extractDecisionPackage(m.content ?? '') : null
-                    if (dp) {
+                    if (pk.decisionMsg) {
                       return (
                           <Fragment key={m.seq != null ? m.seq : i}>
                             <ChatMessage
-                                msg={{...m, content: dp.before + dp.after}}
+                                msg={pk.decisionMsg}
                                 onToggleTool={toggleTool}
                                 expandedTools={expandedTools}
+                                onAutoExpandScroll={nudgeFollow}
                             />
                           </Fragment>
                       )
@@ -925,7 +1134,13 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
                     return (
                         <Fragment key={m.seq != null ? m.seq : i}>
                           <ChatMessage msg={m} onToggleTool={toggleTool} expandedTools={toolExpanded}
-                                       autoScroll={autoScrollOn && stepRunning}/>
+                                       autoScroll={autoScrollOn}
+                                       onAutoExpandScroll={nudgeFollow}
+                                       canEdit={canEditMsg(m)}
+                                       editLocked={editingSeq != null && editingSeq !== m.seq}
+                                       onEditStart={handleEditStart}
+                                       onEditEnd={handleEditEnd}
+                                       onEdit={handleEditMessage}/>
                         </Fragment>
                     )
                   })}
@@ -934,25 +1149,25 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
                     return (
                         <Fragment key={r.id}>
                           {r.thinking && (
-                              <div className="ai-thinking-inline">
+                              <div className="ai-thinking-inline fade-in">
                                 <div className="think-box">
                                   <div className="think-body" style={{display: 'block'}}>
                                     <div className="ai-text">
-                                      {r.thinking}
-                                      {isLast && <span className="stream-cursor"/>}
+                                      {reveal.isOwner('thinking', r.id) ? <SmoothText text={r.thinking} active={streaming}
+                                                                                      streamKey={`${taskId}/${stepId}/think/${r.id}`}
+                                                                                      onReveal={nudgeFollow}/> : r.thinking}
                                     </div>
                                   </div>
                                 </div>
                               </div>
                           )}
                           {r.text ? (
-                              <div className="ai-block">
+                              <div className="ai-block fade-in">
                                 <div className="ai-text">
-                                  {isLast && streaming ? (
-                                      <>
-                                        {r.text}
-                                        <span className="stream-cursor"/>
-                                      </>
+                                  {reveal.isOwner('text', r.id) ? (
+                                      <SmoothText text={r.text} active={streaming}
+                                                  streamKey={`${taskId}/${stepId}/text/${r.id}`}
+                                                  onReveal={nudgeFollow}/>
                                   ) : (
                                       <Markdown>{r.text}</Markdown>
                                   )}
@@ -963,7 +1178,7 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
                               streaming &&
                               !r.thinking &&
                               r.tools.length === 0 && (
-                                  <div className="ai-block">
+                                  <div className="ai-block fade-in">
                                     <div className="ai-text">
                         <span className="loading-text">
                           <span className="loading-spinner"/>
@@ -984,7 +1199,9 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
                                       output={m.output}
                                       status={m.status === 'done' ? 'done' : 'running'}
                                       defaultExpanded={toolExpanded.has(callId)}
-                                      autoScroll={autoScrollOn && stepRunning}
+                                      autoScroll={autoScrollOn}
+                                      onAutoExpandScroll={nudgeFollow}
+                                      revealInput={reveal.isOwner('tool-input', callId)}
                                   />
                                 </div>
                             )
@@ -992,53 +1209,44 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
                         </Fragment>
                     )
                   })}
-                  {askPending && askUserEvt && (
-                      <div className="ask-card">
-                        <div className="ask-head">
-                          <Icon name="message" size={13} gap={6}/>
-                          需求澄清 — AI 在等待你的回答
-                        </div>
-                        <div className="ask-question">
-                          <Markdown>{askUserEvt.question}</Markdown>
-                        </div>
-                        {askUserEvt.options && askUserEvt.options.length > 0 && (
-                            <div className="ask-options">
-                              {askUserEvt.options.map((opt, j) => (
-                                  <button
-                                      key={j}
-                                      className={`ask-option${askSelected === j ? ' selected' : ''}`}
-                                      onClick={() => {
-                                        setAskSelected(j)
-                                        setAskAnswer('')
-                                      }}
-                                  >
-                                    {opt}
-                                  </button>
-                              ))}
-                            </div>
-                        )}
-                        <div className="ask-custom">
-                          <textarea
-                              rows={2}
-                              placeholder="或输入你自己的回答…"
-                              value={askAnswer}
-                              onChange={(e) => {
-                                setAskAnswer(e.target.value)
-                                setAskSelected(null)
-                              }}
-                          />
-                        </div>
-                        <div className="ask-actions">
-                          <button
-                              className="btn btn-primary"
-                              disabled={busy || (askSelected == null && !askAnswer.trim())}
-                              onClick={() => void handleAskSubmit()}
-                          >
-                            <Icon name="check" size={13} gap={5}/>
-                            发送回答
-                          </button>
+                  {reveal.bridge && reveal.bridge.kind === 'text' && (
+                      <div className="ai-block fade-in">
+                        <div className="ai-text">
+                          <SmoothText text={reveal.bridge.text} active={false} resume
+                                      streamKey={reveal.bridge.streamKey}
+                                      onDrained={releaseBridge} onReveal={nudgeFollow}/>
                         </div>
                       </div>
+                  )}
+                  {reveal.bridge && reveal.bridge.kind !== 'text' && (
+                      <div className="ai-tool-inline">
+                        <ToolCard callId={reveal.bridge.key} toolName={reveal.bridge.toolName ?? ''}
+                                  input={reveal.bridge.input}
+                                  status="done" defaultExpanded
+                                  resumeReveal={{input: reveal.bridge.kind === 'tool-input'}}
+                                  onDrained={releaseBridge}
+                                  autoScroll={autoScrollOn}
+                                  onAutoExpandScroll={nudgeFollow}/>
+                      </div>
+                  )}
+                  {askPending && askUserEvt && (
+                      <AskUserCard
+                          title="需求澄清 — AI 在等待你的回答"
+                          question={askUserEvt.question}
+                          options={askUserEvt.options}
+                          selected={askSelected}
+                          onSelect={(j) => {
+                            setAskSelected(j)
+                            setAskAnswer('')
+                          }}
+                          custom={askAnswer}
+                          onCustom={(v) => {
+                            setAskAnswer(v)
+                            setAskSelected(null)
+                          }}
+                          onSubmit={() => void handleAskSubmit()}
+                          busy={busy || editBusy}
+                      />
                   )}
                   {roundGroups.length === 0 && streaming && (
                       <div className="ai-block">
@@ -1066,7 +1274,7 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
                   {retryProgress != null && (
                       <div className="retry-progress">
                         <Icon name="refresh" size={13} gap={8}/>
-                        请求被限流，正在重试 ({retryProgress.count}/{retryProgress.total})...
+                        正在自动重试 ({retryProgress.count}/{retryProgress.total})...
                       </div>
                   )}
                   {llmError && (
@@ -1111,6 +1319,85 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
                         ) : null}
                       </div>
                   )}
+                  {_gateStep && gateRoute && !gateRoute.data.error
+                      && (gateRoute.data.routes?.length ?? 0) > 0 && (() => {
+                        const gr = gateRoute.data
+                        const routes = gr.routes
+                            ?? [{file: gr.file, steps: gr.steps, files: gr.files}]
+                        const cur = routes.find((r) => r.file === routeTab)
+                            ?? routes.find((r) => r.file === gr.file) ?? routes[0]
+                        const curFiles = cur.files ?? []
+                        return (
+                            <div className="gate-route">
+                              <div className="gate-route-head">
+                                <Icon name="list" size={13} gap={6}/>
+                                执行路线（批准哪个方案，系统就按其路线生成执行步骤）
+                              </div>
+                              {routes.length > 1 && (
+                                  <div className="gate-route-tabs">
+                                    {routes.map((r) => (
+                                        <button key={r.file}
+                                                className={`gate-route-tab${r.file === cur.file ? ' active' : ''}`}
+                                                onClick={() => setRouteTab(r.file)}>
+                                          {r.file.replace('-路线.json', '')}
+                                          {r.file === gr.file ? '（推荐）' : ''}
+                                        </button>
+                                    ))}
+                                  </div>
+                              )}
+                              <div className="gate-route-flow">
+                                {buildFlowNodes(cur.steps).map((node, k) => (
+                                    node.kind === 'parallel' ? (
+                                        <div className="gate-route-group" key={k}>
+                                          {node.steps.map((s) => (
+                                              <div className="gate-route-step parallel" key={s.step_id}>
+                                                <div className="route-line">
+                                                  <span className="route-id">{s.step_id}</span>
+                                                  <span className="route-title">{s.title}</span>
+                                                  {s.type && s.type !== 'executor' && <span className="route-type">{s.type}</span>}
+                                                </div>
+                                                {s.description && (
+                                                    <div className="route-desc">{s.description}</div>)}
+                                              </div>
+                                          ))}
+                                          <div className="gate-route-parallel-mark">⇄ 并行</div>
+                                        </div>
+                                    ) : (
+                                        <div className="gate-route-step" key={node.step.step_id}>
+                                          <div className="route-line">
+                                            <span className="route-id">{node.step.step_id}</span>
+                                            <span className="route-title">{node.step.title}</span>
+                                            {node.step.type && node.step.type !== 'executor' && (
+                                                <span className="route-type">{node.step.type}</span>)}
+                                          </div>
+                                          {node.step.description && (
+                                              <div className="route-desc">{node.step.description}</div>)}
+                                        </div>
+                                    )
+                                ))}
+                              </div>
+                              {curFiles.length > 0 && (
+                                  <div className="gate-route-files">
+                                    <div className="gate-route-files-head">
+                                      <Icon name="file" size={12} gap={6}/>
+                                      需改动文件（{curFiles.length}）
+                                    </div>
+                                    <ul className="gate-route-file-list">
+                                      {curFiles.map((f) => (
+                                          <li key={f.path}>
+                                            <span className={`route-file-tag ${f.status === 'new'
+                                                ? 'is-new' : 'is-modify'}`}>
+                                              {f.status === 'new' ? '新增' : '已有'}
+                                            </span>
+                                            <code className="route-file-path">{f.path}</code>
+                                          </li>
+                                      ))}
+                                    </ul>
+                                  </div>
+                              )}
+                            </div>
+                        )
+                      })()}
                   {isGatePending && hasDecisionPkg && approval && (
                       <div className="gate-review-card gate-action-card">
                         <div className="gate-review-head">
@@ -1201,10 +1488,12 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
                           )}
                         </div>
                         <div className="gate-review-actions">
-                          <button className="btn" disabled={approveBusy} onClick={handleApprove}>
+                          <button className="btn" disabled={approveBusy || editBusy}
+                                  onClick={handleApprove}>
                             审批通过
                           </button>
-                          <button className="btn btn-danger" disabled={approveBusy} onClick={() => setRejectOpen(true)}>
+                          <button className="btn btn-danger" disabled={approveBusy || editBusy}
+                                  onClick={() => setRejectOpen(true)}>
                             <Icon name="close" size={12} gap={5}/>
                             拒绝
                           </button>
@@ -1218,6 +1507,7 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
                       <Icon name="chevronDown" size={16} gap={0}/>
                     </button>
                 )}
+                <ScrollDiag/>
               </div>
               <div className="step-footer">
                 <ContextMeter windowSize={contextWindow} prompt={contextTokens}/>
@@ -1228,7 +1518,7 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
                     onStop={stepRunning ? () => intervene('stop', '打断') : undefined}
                     onCompress={handleCompress}
                     running={stepRunning}
-                    busy={busy}
+                    busy={busy || editBusy}
                     autoScroll={autoScrollOn}
                     onToggleAutoScroll={() => setAutoScrollOn((v) => !v)}
                 />
@@ -1246,62 +1536,54 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
                                               outputDurationMs={Math.max(metrics.outputDurationMs, curStep?.output_duration_ms ?? 0)}
                                               requestCount={Math.max(metrics.requests, curStep?.requests ?? 0)}
                                               completion={tokenCompletion}
-                                              roundFirstAt={metrics.startedAt != null
-                                                  ? (metricRequestRef.current?.firstTokenAt ?? null) : null}
-                                              roundComp={metrics.startedAt != null ? roundCompRef.current : 0}/>
+                                              roundFirstAt={metrics.startedAt != null ? metrics.roundFirstAt : null}
+                                              roundComp={metrics.startedAt != null ? metrics.roundComp : 0}/>
                               }
                 />
               </div>
             </>
         )}
-        {choiceOpen && approval?.options?.[selectedOpt ?? -1] && (
-            <div className="modal-overlay show" onClick={() => setChoiceOpen(false)}>
-              <div className="modal" onClick={(e) => e.stopPropagation()}>
-                <h3>按所选选项继续</h3>
-                <div className="field">
-                  <div className="field-label">选项 {String.fromCharCode(65 + (selectedOpt ?? 0))}</div>
-                  <div className="choice-option-text">{approval?.options?.[selectedOpt ?? -1]?.option}</div>
-                </div>
-                <div className="field">
-                  <div className="field-label">补充说明（可选）</div>
-                  <textarea
-                      rows={3}
-                      placeholder="如：调查结果内容、授权信息、限制条件等"
-                      value={choiceNote}
-                      onChange={(e) => setChoiceNote(e.target.value)}
-                  />
-                </div>
-                <div className="modal-actions">
-                  <button onClick={() => setChoiceOpen(false)}>取消</button>
-                  <button className="primary" disabled={approveBusy} onClick={handleChooseConfirm}>
-                    确认发送
-                  </button>
-                </div>
-              </div>
-            </div>
-        )}
-        {rejectOpen && (
-            <div className="modal-overlay show" onClick={() => setRejectOpen(false)}>
-              <div className="modal" onClick={(e) => e.stopPropagation()}>
-                <h3>拒绝审批</h3>
-                <div className="field">
-                  <div className="field-label">原因（必填）</div>
-                  <textarea
-                      rows={3}
-                      placeholder="请输入拒绝原因"
-                      value={rejectReason}
-                      onChange={(e) => setRejectReason(e.target.value)}
-                  />
-                </div>
-                <div className="modal-actions">
-                  <button onClick={() => setRejectOpen(false)}>取消</button>
-                  <button className="primary" disabled={!rejectReason.trim()} onClick={handleRejectConfirm}>
-                    确认拒绝
-                  </button>
-                </div>
-              </div>
-            </div>
-        )}
+        <ModalShell open={!!(choiceOpen && approval?.options?.[selectedOpt ?? -1])}
+                    onRequestClose={() => setChoiceOpen(false)}>
+          <h3>按所选选项继续</h3>
+          <div className="field">
+            <div className="field-label">选项 {String.fromCharCode(65 + (selectedOpt ?? 0))}</div>
+            <div className="choice-option-text">{approval?.options?.[selectedOpt ?? -1]?.option}</div>
+          </div>
+          <div className="field">
+            <div className="field-label">补充说明（可选）</div>
+            <textarea
+                rows={3}
+                placeholder="如：调查结果内容、授权信息、限制条件等"
+                value={choiceNote}
+                onChange={(e) => setChoiceNote(e.target.value)}
+            />
+          </div>
+          <div className="modal-actions">
+            <button onClick={() => setChoiceOpen(false)}>取消</button>
+            <button className="primary" disabled={approveBusy} onClick={handleChooseConfirm}>
+              确认发送
+            </button>
+          </div>
+        </ModalShell>
+        <ModalShell open={rejectOpen} onRequestClose={() => setRejectOpen(false)}>
+          <h3>拒绝审批</h3>
+          <div className="field">
+            <div className="field-label">原因（必填）</div>
+            <textarea
+                rows={3}
+                placeholder="请输入拒绝原因"
+                value={rejectReason}
+                onChange={(e) => setRejectReason(e.target.value)}
+            />
+          </div>
+          <div className="modal-actions">
+            <button onClick={() => setRejectOpen(false)}>取消</button>
+            <button className="primary" disabled={!rejectReason.trim()} onClick={handleRejectConfirm}>
+              确认拒绝
+            </button>
+          </div>
+        </ModalShell>
         <ConfirmDialog
             open={confirmReset}
             title="重置后续流程？"
@@ -1311,7 +1593,7 @@ export default function StepDetail({taskId, stepId}: StepDetailProps) {
             onCancel={() => setConfirmReset(false)}
             confirmText="确认发送并重置"
         />
-        {toast && <ErrorToast message={toast} onClose={() => setToast('')}/>}
+        <ToastShell message={toast} onClose={() => setToast('')} duration={3000}/>
       </>
   )
 }

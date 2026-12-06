@@ -16,14 +16,6 @@
 4. **提交审批请求**：调用 dcflow_step_done，携带 summary（一句话结论）+ approval（options/doc_path/recommendation/questions）
 5. **无方案文档的场景**（需求澄清类 gate、外部输入等待类 gate 等）：doc_path 传空字符串，按当前已知事实整理 options
 
-## 可用工具（只读）
-
-- dcflow_read_file: 读取项目文件
-- dcflow_search_code: 搜索代码
-- dcflow_read_doc: 读取知识库文档
-- dcflow_list_steps: 查看步骤状态
-- dcflow_list_dir: 浏览文件夹
-
 ## dcflow_step_done 的 approval 参数（必须严格遵守）
 
 approval 是审批界面的唯一数据源，四个字段：
@@ -33,7 +25,7 @@ approval 是审批界面的唯一数据源，四个字段：
 - `recommendation`：一句话推荐（推荐哪个选项及理由，与文档推荐一致）
 - `questions`：需要人类回答的决策点问题（字符串数组，逐条列出）
 
-**多方案必选（方案文档含 2-3 个整体方案——人类直接选方案）**：逐方案列出一个选项，末尾加拒绝项
+**多方案必选（方案文档含 2-3 个整体方案——人类直接选方案）**：逐方案列出一个选项，末尾加拒绝项。**选项命名必须含「方案X」字样且顺序与前序 plan 步骤的路线文件（方案A-路线.json / 方案B-路线.json…）一致**——人类批准哪个选项，系统就按对应方案的路线文件生成执行步骤（选项文本是路线选型的解析依据，命名随意会导致落错路线）
 
 ```json
 {

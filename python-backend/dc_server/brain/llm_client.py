@@ -2,11 +2,53 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
+import sys
 import time
+import uuid
 from typing import AsyncIterator, Dict, List, Optional
 
 import httpx
 import openai
+
+
+def _keepalive_socket_options() -> list:
+    opts = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]
+    try:
+        if sys.platform == "win32":
+            opts += [(socket.IPPROTO_TCP, 3, 30),
+                     (socket.IPPROTO_TCP, 17, 10),
+                     (socket.IPPROTO_TCP, 16, 3)]
+        else:
+            opts += [(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 30),
+                     (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10),
+                     (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)]
+    except AttributeError:
+        return opts
+    probe = socket.socket()
+    try:
+        for opt in opts:
+            probe.setsockopt(*opt)
+    except OSError:
+        return [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]
+    finally:
+        probe.close()
+    return opts
+
+
+def _normalize_api_style(v) -> str:
+    s = str(v or "").strip().lower()
+    return s if s in ("openai", "anthropic", "gemini") else ""
+
+
+def _is_anthropic_endpoint(base_url: str) -> bool:
+    try:
+        from urllib.parse import urlparse
+
+        path = (urlparse(str(base_url or "")).path or "").strip("/")
+        return "anthropic" in [seg.lower() for seg in path.split("/") if seg]
+    except Exception:
+        return False
 
 
 class LlmError(Exception):
@@ -23,30 +65,33 @@ class LlmAborted(Exception):
 
 class _ThinkTagSplitter:
 
-    _OPEN_TAGS = ("<think>", "<thinking>")
-    _CLOSE_TAGS = ("</think>", "</thinking>")
+    _OPEN_TAGS = ("<think>", "<thinking>", "<analysis>", "<summary>", "<thought>")
+    _CLOSE_TAGS = ("</think>", "</thinking>", "</analysis>", "</summary>", "</thought>")
+    _TAG_MODES = ("reasoning", "reasoning", "discard", "reasoning", "reasoning")
 
     def __init__(self) -> None:
-        self._in_think = False
+        self._in_tag = False
         self._buf = ""
         self._close_tag = self._CLOSE_TAGS[0]
+        self._mode = self._TAG_MODES[0]
 
     def feed(self, chunk: str) -> list[tuple[str, str]]:
         self._buf += chunk or ""
         out: list[tuple[str, str]] = []
         while self._buf:
-            if self._in_think:
+            if self._in_tag:
                 idx = self._buf.find(self._close_tag)
                 if idx >= 0:
-                    if idx:
-                        out.append(("reasoning", self._buf[:idx]))
+                    if idx and self._mode != "discard":
+                        out.append((self._mode, self._buf[:idx]))
                     self._buf = self._buf[idx + len(self._close_tag):]
-                    self._in_think = False
+                    self._in_tag = False
                     continue
                 keep = self._partial_len(self._close_tag)
                 if keep < len(self._buf):
                     emit = len(self._buf) - keep
-                    out.append(("reasoning", self._buf[:emit]))
+                    if self._mode != "discard":
+                        out.append((self._mode, self._buf[:emit]))
                     self._buf = self._buf[emit:]
                 break
             open_hits = [(self._buf.find(t), t) for t in self._OPEN_TAGS]
@@ -60,8 +105,10 @@ class _ThinkTagSplitter:
                 if open_idx:
                     out.append(("text", self._buf[:open_idx]))
                 self._buf = self._buf[open_idx + len(tag):]
-                self._close_tag = self._CLOSE_TAGS[self._OPEN_TAGS.index(tag)]
-                self._in_think = True
+                tag_i = self._OPEN_TAGS.index(tag)
+                self._close_tag = self._CLOSE_TAGS[tag_i]
+                self._mode = self._TAG_MODES[tag_i]
+                self._in_tag = True
                 continue
             if close_idx >= 0:
                 tag = next(t for i, t in close_hits if i == close_idx)
@@ -80,8 +127,10 @@ class _ThinkTagSplitter:
     def flush(self) -> list[tuple[str, str]]:
         if not self._buf:
             return []
-        kind = "reasoning" if self._in_think else "text"
+        kind = self._mode if self._in_tag else "text"
         seg, self._buf = self._buf, ""
+        if kind == "discard":
+            return []
         return [(kind, seg)]
 
     def _partial_len(self, tag: str) -> int:
@@ -91,15 +140,239 @@ class _ThinkTagSplitter:
         return 0
 
 
+def _tail_prefix_len(text: str, tag: str) -> int:
+    for n in range(min(len(text), len(tag) - 1), 0, -1):
+        if text.endswith(tag[:n]):
+            return n
+    return 0
+
+
+def _xml_tool_specs(tools: Optional[list[dict]]) -> dict[str, dict]:
+    specs: dict[str, dict] = {}
+    for t in tools or []:
+        fn = t.get("function") if isinstance(t, dict) else None
+        if not isinstance(fn, dict):
+            continue
+        name = str(fn.get("name") or "").strip()
+        if not name.startswith("dcflow_"):
+            continue
+        props = (fn.get("parameters") or {}).get("properties") or {}
+        params = {str(k): str((v or {}).get("type") or "string")
+                  for k, v in props.items()}
+        specs[name] = {"params": params, "any": not params}
+    return specs
+
+
+def _route_xml_pairs(pairs: list[tuple[str, str]],
+                     xml_calls: list[str]) -> list[dict]:
+    evs: list[dict] = []
+    for k2, s2 in pairs:
+        if k2 == "text":
+            evs.append({"type": "text", "text": s2})
+        else:
+            xml_calls.append(s2)
+    return evs
+
+
+class _XmlToolCallSplitter:
+
+    def __init__(self, tool_specs: dict[str, dict]) -> None:
+        self._specs = tool_specs or {}
+        self._open_tags = tuple(f"<{n}>" for n in self._specs)
+        self._buf = ""
+        self._cur_tool = ""
+        self._block = ""
+        self._cur_param = ""
+        self._val_parts: list[str] = []
+        self._args: dict = {}
+        self._seq = 0
+
+    def feed(self, chunk: str) -> list[tuple[str, str]]:
+        chunk = chunk or ""
+        if not self._specs:
+            return [("text", chunk)] if chunk else []
+        if self._cur_tool:
+            self._block += chunk
+        else:
+            self._buf += chunk
+        out: list[tuple[str, str]] = []
+        while True:
+            if self._cur_tool:
+                call, remainder, stalled = self._advance_block()
+                if call:
+                    out.append(("tool_call", call))
+                if remainder is not None:
+                    self._buf += remainder
+                    continue
+                if stalled:
+                    break
+                continue
+            if not self._buf:
+                break
+            hits = [(self._buf.find(t), t) for t in self._open_tags]
+            hits = [(i, t) for i, t in hits if i >= 0]
+            if hits:
+                idx, tag = min(hits)
+                if idx:
+                    out.append(("text", self._buf[:idx]))
+                self._buf = self._buf[idx + len(tag):]
+                self._cur_tool = tag[1:-1]
+                self._block = self._buf
+                self._buf = ""
+                self._args = {}
+                self._cur_param = ""
+                self._val_parts = []
+                continue
+            keep = max(_tail_prefix_len(self._buf, t) for t in self._open_tags)
+            if keep < len(self._buf):
+                emit = len(self._buf) - keep
+                out.append(("text", self._buf[:emit]))
+                self._buf = self._buf[emit:]
+            break
+        return out
+
+    def flush(self) -> list[tuple[str, str]]:
+        if self._cur_tool:
+            self._cur_tool = ""
+            self._block = ""
+            self._cur_param = ""
+            self._val_parts = []
+            self._args = {}
+            return []
+        if not self._buf:
+            return []
+        seg, self._buf = self._buf, ""
+        return [("text", seg)]
+
+    def _param_names(self) -> list[str]:
+        spec = self._specs.get(self._cur_tool) or {}
+        if spec.get("any"):
+            return []
+        return list((spec.get("params") or {}))
+
+    def _any_param_hits(self) -> list[tuple[int, str]]:
+        hits: list[tuple[int, str]] = []
+        start = 0
+        text = self._block
+        while True:
+            i = text.find("<", start)
+            if i < 0:
+                break
+            j = text.find(">", i + 1)
+            if j < 0:
+                break
+            name = text[i + 1:j]
+            if name and "/" not in name and " " not in name and "\n" not in name:
+                hits.append((i, name))
+            start = j + 1
+        return hits
+
+    def _advance_block(self) -> tuple[Optional[str], Optional[str], bool]:
+        close = f"</{self._cur_tool}>"
+        if self._cur_param:
+            pclose = f"</{self._cur_param}>"
+            idx = self._block.find(pclose)
+            if idx >= 0:
+                self._val_parts.append(self._block[:idx])
+                self._args[self._cur_param] = self._coerce(
+                    self._cur_param, "".join(self._val_parts))
+                self._block = self._block[idx + len(pclose):]
+                self._cur_param = ""
+                self._val_parts = []
+                return None, None, False
+            keep = _tail_prefix_len(self._block, pclose)
+            emit = len(self._block) - keep
+            if emit > 0:
+                self._val_parts.append(self._block[:emit])
+                self._block = self._block[emit:]
+            return None, None, True
+        spec = self._specs.get(self._cur_tool) or {}
+        if spec.get("any"):
+            hits = self._any_param_hits()
+        else:
+            hits = [(self._block.find(f"<{p}>"), p) for p in self._param_names()]
+            hits = [(i, p) for i, p in hits if i >= 0]
+        ci = self._block.find(close)
+        oi, op = min(hits) if hits else (-1, "")
+        if oi >= 0 and (ci < 0 or oi < ci):
+            self._block = self._block[oi + len(op) + 2:]
+            self._cur_param = op
+            self._val_parts = []
+            return None, None, False
+        if ci >= 0:
+            remainder = self._block[ci + len(close):]
+            return self._finish_block(), remainder, False
+        tags = [close] if spec.get("any") else [f"<{p}>" for p in self._param_names()] + [close]
+        keep = max(_tail_prefix_len(self._block, t) for t in tags)
+        if spec.get("any"):
+            lt = self._block.rfind("<")
+            if lt >= 0 and self._block.find(">", lt + 1) < 0:
+                keep = max(keep, len(self._block) - lt)
+        if keep < len(self._block):
+            self._block = self._block[len(self._block) - keep:] if keep else ""
+        return None, None, True
+
+    def _finish_block(self) -> str:
+        self._seq += 1
+        name = self._cur_tool
+        cid = f"call_xml_{uuid.uuid4().hex[:10]}_{self._seq}"
+        args = self._args
+        self._cur_tool = ""
+        self._block = ""
+        self._cur_param = ""
+        self._val_parts = []
+        self._args = {}
+        return json.dumps({"id": cid, "name": name,
+                           "arguments": json.dumps(args, ensure_ascii=False)},
+                          ensure_ascii=False)
+
+    def _coerce(self, param: str, value: str):
+        v = value
+        if v.startswith("\r\n"):
+            v = v[2:]
+        elif v.startswith("\n"):
+            v = v[1:]
+        if v.endswith("\r\n"):
+            v = v[:-2]
+        elif v.endswith("\n"):
+            v = v[:-1]
+        typ = str(((self._specs.get(self._cur_tool) or {}).get("params") or {})
+                  .get(param) or "string")
+        if typ in ("integer", "number"):
+            s = v.strip()
+            try:
+                return int(s)
+            except (ValueError, TypeError):
+                try:
+                    return float(s)
+                except (ValueError, TypeError):
+                    return v
+        if typ == "boolean":
+            s = v.strip().lower()
+            return (s == "true") if s in ("true", "false") else v
+        if typ in ("array", "object"):
+            try:
+                return json.loads(v)
+            except (ValueError, TypeError):
+                return v
+        return v
+
+
 class LlmClient:
     def __init__(self, cfg: dict, idle_timeout: float = 180.0,
-                 total_timeout: float = 600.0) -> None:
+                 total_timeout: float = 900.0) -> None:
         self._client = openai.AsyncOpenAI(
             base_url=cfg["base_url"], api_key=cfg["api_key"], max_retries=0,
-            timeout=httpx.Timeout(timeout=600.0, connect=60.0),
-            default_headers={"User-Agent": "python-httpx/0.27.2"})
+            timeout=httpx.Timeout(timeout=900.0, connect=60.0),
+            default_headers={"User-Agent": "python-httpx/0.27.2"},
+            http_client=httpx.AsyncClient(
+                transport=httpx.AsyncHTTPTransport(
+                    socket_options=_keepalive_socket_options()),
+                timeout=httpx.Timeout(timeout=900.0, connect=60.0)))
         self._model = cfg["model"]
         self._base_url = cfg["base_url"]
+        self._api_style = (_normalize_api_style(cfg.get("api_style"))
+                           or ("anthropic" if _is_anthropic_endpoint(self._base_url) else ""))
         self._api_key = cfg["api_key"]
         self._idle_timeout = idle_timeout
         self._total_timeout = total_timeout
@@ -110,6 +383,10 @@ class LlmClient:
             await self._client.close()
         except Exception:  # noqa: BLE001
             pass
+
+    async def list_models(self) -> list[str]:
+        resp = await self._client.models.list()
+        return sorted({str(m.id) for m in resp.data})
 
     @staticmethod
     def _error_message(exc: openai.APIStatusError) -> str:
@@ -132,24 +409,38 @@ class LlmClient:
 
     async def stream_chat(self, messages: list[dict], tools: Optional[list[dict]],
                           signal: Optional[asyncio.Event]) -> AsyncIterator[dict]:
-        if self._is_gemini(self._model):
+        style = self._api_style
+        if style == "gemini" or (not style and self._is_gemini(self._model)):
             async for ev in self._stream_gemini(messages, tools, signal):
                 yield ev
             return
-        if self._is_claude(self._model):
+        if style == "anthropic" or (not style and self._is_claude(self._model)):
             async for ev in self._stream_anthropic(messages, tools, signal):
                 yield ev
             return
         if signal is not None and signal.is_set():
             raise LlmAborted()
         try:
-            stream = await self._client.chat.completions.create(
+            create_task = asyncio.ensure_future(self._client.chat.completions.create(
                 model=self._model,
-                messages=messages,
+                messages=[{k: v for k, v in m.items() if k != "reasoning_signature"}
+                          for m in messages],
                 tools=tools,
                 stream=True,
                 stream_options={"include_usage": True},
-            )
+            ))
+            if signal is not None:
+                sig_wait = asyncio.ensure_future(signal.wait())
+                try:
+                    _done, _pend = await asyncio.wait(
+                        {create_task, sig_wait},
+                        return_when=asyncio.FIRST_COMPLETED)
+                    if sig_wait in _done and not create_task.done():
+                        create_task.cancel()
+                        raise LlmAborted()
+                finally:
+                    sig_wait.cancel()
+            stream = await create_task
         except openai.APIStatusError as exc:
             raise LlmError(exc.status_code, self._error_message(exc)) from None
         except (LlmError, LlmAborted):
@@ -160,7 +451,12 @@ class LlmClient:
         iterator = stream.__aiter__()
         tool_slots: Dict[int, dict] = {}
         think_splitter = _ThinkTagSplitter()
+        xml_splitter = _XmlToolCallSplitter(_xml_tool_specs(tools))
+        xml_calls: list[str] = []
         t0 = time.monotonic()
+        got_any_chunk = False
+        finish_reason: Optional[str] = None
+        got_text = False
         try:
             while True:
                 if signal is not None and signal.is_set():
@@ -175,7 +471,7 @@ class LlmClient:
                         sig_task = asyncio.create_task(signal.wait())
                         done, pending = await asyncio.wait(
                             [anext_task, sig_task],
-                            timeout=min(self._idle_timeout, remaining),
+                            timeout=remaining,
                             return_when=asyncio.FIRST_COMPLETED)
                         for t in pending:
                             t.cancel()
@@ -186,22 +482,19 @@ class LlmClient:
                         elif sig_task in done:
                             raise LlmAborted()
                         else:
-                            if time.monotonic() - t0 >= self._total_timeout:
-                                raise LlmError(0, f"LLM 流式响应总时长超时（>{self._total_timeout:g}s）") from None
-                            raise LlmError(0, f"LLM 流式响应空闲超时（{self._idle_timeout:g}s 无数据）") from None
+                            raise LlmError(0, f"LLM 流式响应总时长超时（>{self._total_timeout:g}s）") from None
                     else:
                         chunk = await asyncio.wait_for(
-                            iterator.__anext__(), timeout=min(self._idle_timeout, remaining))
+                            iterator.__anext__(), timeout=remaining)
                 except StopAsyncIteration:
                     break
                 except asyncio.TimeoutError:
-                    if time.monotonic() - t0 >= self._total_timeout:
-                        raise LlmError(0, f"LLM 流式响应总时长超时（>{self._total_timeout:g}s）") from None
-                    raise LlmError(0, f"LLM 流式响应空闲超时（{self._idle_timeout:g}s 无数据）") from None
+                    raise LlmError(0, f"LLM 流式响应总时长超时（>{self._total_timeout:g}s）") from None
                 except (LlmError, LlmAborted):
                     raise
                 except Exception as exc:
                     raise LlmError(0, f"LLM 流式响应中断：{type(exc).__name__}: {exc}") from None
+                got_any_chunk = True
                 usage = getattr(chunk, "usage", None)
                 if usage is not None and getattr(usage, "prompt_tokens", None) is not None:
                     details = getattr(usage, "prompt_tokens_details", None) or {}
@@ -213,14 +506,22 @@ class LlmClient:
                     continue
                 if not chunk.choices:
                     continue
+                _fr = getattr(chunk.choices[0], "finish_reason", None)
+                if _fr:
+                    finish_reason = _fr
                 delta = chunk.choices[0].delta
                 if getattr(delta, "reasoning_content", None):
                     yield {"type": "reasoning", "text": delta.reasoning_content}
                 if getattr(delta, "reasoning", None):
                     yield {"type": "reasoning", "text": delta.reasoning}
                 if delta.content:
+                    got_text = True
                     for kind, seg in think_splitter.feed(delta.content):
-                        yield {"type": kind, "text": seg}
+                        if kind != "text":
+                            yield {"type": kind, "text": seg}
+                            continue
+                        for ev in _route_xml_pairs(xml_splitter.feed(seg), xml_calls):
+                            yield ev
                 if delta.tool_calls:
                     for tc in delta.tool_calls:
                         slot = tool_slots.setdefault(tc.index, {"id": None, "name": None, "arguments": []})
@@ -239,13 +540,34 @@ class LlmClient:
         finally:
             await stream.close()
 
+        if not got_any_chunk:
+            raise LlmError(503, "LLM 流未返回任何内容（疑似网关 200 包裹的上游错误/空流）")
+
+        if finish_reason in ("length", "max_tokens", "content_filter"):
+            raise LlmError(400, f"LLM 输出被截断（finish_reason={finish_reason}）——"
+                             "请缩减上下文或分步产出；同一请求重发仍会被截断，不自动重试")
+        if (finish_reason is None and not got_text and not tool_slots
+                and not xml_calls):
+            raise LlmError(503, "LLM 流缺少结束标记（疑似网关中途断流），本轮内容已丢弃")
+
         for kind, seg in think_splitter.flush():
-            yield {"type": kind, "text": seg}
+            if kind != "text":
+                yield {"type": kind, "text": seg}
+                continue
+            for ev in _route_xml_pairs(xml_splitter.feed(seg), xml_calls):
+                yield ev
+        for ev in _route_xml_pairs(xml_splitter.flush(), xml_calls):
+            yield ev
 
         for index in sorted(tool_slots):
             slot = tool_slots[index]
             yield {"type": "tool_call", "id": slot["id"], "name": slot["name"],
                    "arguments": "".join(slot["arguments"])}
+        if not tool_slots:
+            for seg in xml_calls:
+                p = json.loads(seg)
+                yield {"type": "tool_call", "id": p["id"], "name": p["name"],
+                       "arguments": p["arguments"]}
 
 
     @staticmethod
@@ -391,8 +713,14 @@ class LlmClient:
         tool_calls: List[dict] = []
         last_usage: Optional[dict] = None
         got_output = False
+        tag_splitter = _ThinkTagSplitter()
+        xml_splitter = _XmlToolCallSplitter(_xml_tool_specs(tools))
+        xml_calls: list[str] = []
+        got_any_chunk = False
         try:
-            async with httpx.AsyncClient(timeout=None) as client:
+            transport = httpx.AsyncHTTPTransport(
+                socket_options=_keepalive_socket_options())
+            async with httpx.AsyncClient(timeout=None, transport=transport) as client:
                 async with client.stream("POST", url, json=payload, headers=headers) as resp:
                     if resp.status_code >= 400:
                         text = (await resp.aread()).decode(errors="replace")
@@ -408,13 +736,11 @@ class LlmClient:
                             raise LlmError(0, f"LLM 流式响应总时长超时（>{self._total_timeout:g}s）")
                         try:
                             line = await asyncio.wait_for(
-                                lines.__anext__(), timeout=min(self._idle_timeout, remaining))
+                                lines.__anext__(), timeout=remaining)
                         except StopAsyncIteration:
                             break
                         except asyncio.TimeoutError:
-                            if time.monotonic() - t0 >= self._total_timeout:
-                                raise LlmError(0, f"LLM 流式响应总时长超时（>{self._total_timeout:g}s）") from None
-                            raise LlmError(0, f"LLM 流式响应空闲超时（{self._idle_timeout:g}s 无数据）") from None
+                            raise LlmError(0, f"LLM 流式响应总时长超时（>{self._total_timeout:g}s）") from None
                         except httpx.HTTPError as exc:
                             raise LlmError(0, f"LLM 流式响应中断：{type(exc).__name__}: {exc}") from None
                         line = (line or "").strip()
@@ -427,6 +753,7 @@ class LlmClient:
                             data = json.loads(data_str)
                         except (ValueError, TypeError):
                             continue
+                        got_any_chunk = True
                         if data.get("usageMetadata"):
                             last_usage = data["usageMetadata"]
                         for cand in data.get("candidates") or []:
@@ -452,7 +779,13 @@ class LlmClient:
                                     yield {"type": "reasoning", "text": text}
                                 elif text:
                                     got_output = True
-                                    yield {"type": "text", "text": text}
+                                    for kind, seg in tag_splitter.feed(text):
+                                        if kind != "text":
+                                            yield {"type": kind, "text": seg}
+                                            continue
+                                        for ev in _route_xml_pairs(
+                                                xml_splitter.feed(seg), xml_calls):
+                                            yield ev
                             fr = cand.get("finishReason")
                             if fr in ("SAFETY", "RECITATION") and not got_output:
                                 raise LlmError(0, f"Gemini 拒绝生成（finishReason={fr}）")
@@ -463,6 +796,18 @@ class LlmClient:
         except Exception as exc:
             raise LlmError(0, f"LLM 请求失败：{type(exc).__name__}: {exc}") from None
 
+        if not got_any_chunk:
+            raise LlmError(503, "LLM 流未返回任何内容（疑似网关 200 包裹的上游错误/空流）")
+
+        for kind, seg in tag_splitter.flush():
+            if kind != "text":
+                yield {"type": kind, "text": seg}
+                continue
+            for ev in _route_xml_pairs(xml_splitter.feed(seg), xml_calls):
+                yield ev
+        for ev in _route_xml_pairs(xml_splitter.flush(), xml_calls):
+            yield ev
+
         if last_usage:
             yield {"type": "usage",
                    "prompt": last_usage.get("promptTokenCount") or 0,
@@ -472,9 +817,26 @@ class LlmClient:
         for tc in tool_calls:
             yield {"type": "tool_call", "id": tc["id"], "name": tc["name"],
                    "arguments": tc["arguments"]}
+        if not tool_calls:
+            for seg in xml_calls:
+                p = json.loads(seg)
+                yield {"type": "tool_call", "id": p["id"], "name": p["name"],
+                       "arguments": p["arguments"]}
 
 
     _ANTHROPIC_MAX_TOKENS = 8192
+    _ANTHROPIC_STYLE_MAX_TOKENS = 65536
+    _ANTHROPIC_THINKING_BUDGET = 24576
+
+    def _anthropic_max_tokens(self) -> int:
+        if self._is_claude(self._model):
+            return self._ANTHROPIC_MAX_TOKENS
+        return self._ANTHROPIC_STYLE_MAX_TOKENS
+
+    def _anthropic_thinking_config(self) -> Optional[dict]:
+        if self._is_claude(self._model):
+            return None
+        return {"type": "enabled", "budget_tokens": self._ANTHROPIC_THINKING_BUDGET}
 
     @staticmethod
     def _is_claude(model: str) -> bool:
@@ -527,6 +889,14 @@ class LlmClient:
                 continue
             text = m.get("content")
             blocks: List[dict] = []
+            if role == "assistant":
+                rc = str(m.get("reasoning_content") or "")
+                if rc:
+                    tb: dict = {"type": "thinking", "thinking": rc}
+                    sig = str(m.get("reasoning_signature") or "")
+                    if sig:
+                        tb["signature"] = sig
+                    blocks.append(tb)
             if text:
                 blocks.append({"type": "text", "text": str(text)})
             if role == "assistant":
@@ -550,7 +920,7 @@ class LlmClient:
                     pending.append((tuid, name))
             if not blocks:
                 continue
-            append_content("model" if role == "assistant" else "user", blocks)
+            append_content("assistant" if role == "assistant" else "user", blocks)
 
         if not contents or contents[0]["role"] != "user":
             contents.insert(0, {"role": "user", "content": [{"type": "text", "text": " "}]})
@@ -596,8 +966,12 @@ class LlmClient:
         import httpx
 
         url = self._base_url.rstrip("/") + "/messages"
-        payload = self._to_anthropic_payload(messages, tools)
+        payload = self._to_anthropic_payload(messages, tools,
+                                             max_tokens=self._anthropic_max_tokens())
         payload["model"] = self._model
+        thinking_cfg = self._anthropic_thinking_config()
+        if thinking_cfg:
+            payload["thinking"] = thinking_cfg
         payload["stream"] = True
         headers = {"x-api-key": self._api_key,
                    "anthropic-version": "2023-06-01",
@@ -608,8 +982,16 @@ class LlmClient:
         tool_blocks: Dict[int, dict] = {}
         tool_order: List[int] = []
         usage_input = usage_cached = usage_output = 0
+        stop_reason: Optional[str] = None
+        got_text = False
+        tag_splitter = _ThinkTagSplitter()
+        xml_splitter = _XmlToolCallSplitter(_xml_tool_specs(tools))
+        xml_calls: list[str] = []
+        got_any_chunk = False
         try:
-            async with httpx.AsyncClient(timeout=None) as client:
+            transport = httpx.AsyncHTTPTransport(
+                socket_options=_keepalive_socket_options())
+            async with httpx.AsyncClient(timeout=None, transport=transport) as client:
                 async with client.stream("POST", url, json=payload, headers=headers) as resp:
                     if resp.status_code >= 400:
                         text = (await resp.aread()).decode(errors="replace")
@@ -626,13 +1008,11 @@ class LlmClient:
                             raise LlmError(0, f"LLM 流式响应总时长超时（>{self._total_timeout:g}s）")
                         try:
                             line = await asyncio.wait_for(
-                                lines.__anext__(), timeout=min(self._idle_timeout, remaining))
+                                lines.__anext__(), timeout=remaining)
                         except StopAsyncIteration:
                             break
                         except asyncio.TimeoutError:
-                            if time.monotonic() - t0 >= self._total_timeout:
-                                raise LlmError(0, f"LLM 流式响应总时长超时（>{self._total_timeout:g}s）") from None
-                            raise LlmError(0, f"LLM 流式响应空闲超时（{self._idle_timeout:g}s 无数据）") from None
+                            raise LlmError(0, f"LLM 流式响应总时长超时（>{self._total_timeout:g}s）") from None
                         except httpx.HTTPError as exc:
                             raise LlmError(0, f"LLM 流式响应中断：{type(exc).__name__}: {exc}") from None
                         line = (line or "").strip()
@@ -650,6 +1030,7 @@ class LlmClient:
                             data = json.loads(data_str)
                         except (ValueError, TypeError):
                             continue
+                        got_any_chunk = True
                         ev_type = data.get("type") or cur_event
                         if ev_type == "error":
                             err = data.get("error") or {}
@@ -673,10 +1054,20 @@ class LlmClient:
                             delta = data.get("delta") or {}
                             dtype = delta.get("type")
                             if dtype == "text_delta":
-                                yield {"type": "text", "text": delta.get("text") or ""}
+                                got_text = True
+                                for kind, seg in tag_splitter.feed(delta.get("text") or ""):
+                                    if kind != "text":
+                                        yield {"type": kind, "text": seg}
+                                        continue
+                                    for ev in _route_xml_pairs(
+                                            xml_splitter.feed(seg), xml_calls):
+                                        yield ev
                             elif dtype == "thinking_delta":
                                 yield {"type": "reasoning",
                                        "text": delta.get("thinking") or ""}
+                            elif dtype == "signature_delta":
+                                yield {"type": "reasoning_signature",
+                                       "text": delta.get("signature") or ""}
                             elif dtype == "input_json_delta":
                                 tb = tool_blocks.get(data.get("index"))
                                 if tb:
@@ -686,6 +1077,9 @@ class LlmClient:
                             if idx is not None and idx in tool_blocks:
                                 tool_order.append(idx)
                         elif ev_type == "message_delta":
+                            _sr = (data.get("delta") or {}).get("stop_reason")
+                            if _sr:
+                                stop_reason = _sr
                             usage = data.get("usage") or {}
                             out = usage.get("output_tokens") or 0
                             if out > usage_output:
@@ -697,6 +1091,25 @@ class LlmClient:
         except Exception as exc:
             raise LlmError(0, f"LLM 请求失败：{type(exc).__name__}: {exc}") from None
 
+        if not got_any_chunk:
+            raise LlmError(503, "LLM 流未返回任何内容（疑似网关 200 包裹的上游错误/空流）")
+
+        if stop_reason == "max_tokens":
+            raise LlmError(400, "LLM 输出被截断（stop_reason=max_tokens）——"
+                             "请缩减上下文或分步产出；同一请求重发仍会被截断，不自动重试")
+        if (stop_reason is None and not got_text and not tool_blocks
+                and not xml_calls):
+            raise LlmError(503, "LLM 流缺少结束标记（疑似网关中途断流），本轮内容已丢弃")
+
+        for kind, seg in tag_splitter.flush():
+            if kind != "text":
+                yield {"type": kind, "text": seg}
+                continue
+            for ev in _route_xml_pairs(xml_splitter.feed(seg), xml_calls):
+                yield ev
+        for ev in _route_xml_pairs(xml_splitter.flush(), xml_calls):
+            yield ev
+
         if usage_input or usage_output:
             yield {"type": "usage", "prompt": usage_input,
                    "cached": usage_cached, "completion": usage_output}
@@ -704,3 +1117,8 @@ class LlmClient:
             tb = tool_blocks[idx]
             yield {"type": "tool_call", "id": tb["id"], "name": tb["name"],
                    "arguments": "".join(tb["args"])}
+        if not tool_blocks:
+            for seg in xml_calls:
+                p = json.loads(seg)
+                yield {"type": "tool_call", "id": p["id"], "name": p["name"],
+                       "arguments": p["arguments"]}

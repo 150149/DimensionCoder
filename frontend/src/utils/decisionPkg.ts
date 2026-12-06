@@ -86,3 +86,45 @@ export function hasDecisionPackageInMessages(messages: { role?: string; content?
     }
     return false
 }
+
+
+interface ExtractEntry {
+    contentRef: string
+    ask: { before: string; after: string; pkg: AskUserPackage } | null
+    decision: { before: string; after: string; pkg: DecisionPackage } | null
+    askMsg: unknown
+    decisionMsg: unknown
+}
+
+const pkgCache = new WeakMap<object, ExtractEntry>()
+
+export interface MsgPackages<M> {
+    ask: { before: string; after: string; pkg: AskUserPackage } | null
+    decision: { before: string; after: string; pkg: DecisionPackage } | null
+    askMsg: M | null
+    decisionMsg: M | null
+}
+
+export function extractMsgPackages<M extends { role?: string; content?: string }>(m: M): MsgPackages<M> {
+    if (m.role !== 'assistant') {
+        return {ask: null, decision: null, askMsg: null, decisionMsg: null}
+    }
+    const content = m.content ?? ''
+    const cached = pkgCache.get(m as object)
+    if (cached && cached.contentRef === content) {
+        return {
+            ask: cached.ask, decision: cached.decision,
+            askMsg: cached.askMsg as M | null, decisionMsg: cached.decisionMsg as M | null
+        }
+    }
+    const ask = extractAskUserPackage(content)
+    const decision = ask ? null : extractDecisionPackage(content)
+    const askMsg = ask ? {...m, content: ask.before + ask.after} : null
+    const decisionMsg = decision ? {...m, content: decision.before + decision.after} : null
+    const entry: ExtractEntry = {contentRef: content, ask, decision, askMsg, decisionMsg}
+    try {
+        pkgCache.set(m as object, entry)
+    } catch {
+    }
+    return {ask, decision, askMsg: askMsg as M | null, decisionMsg: decisionMsg as M | null}
+}

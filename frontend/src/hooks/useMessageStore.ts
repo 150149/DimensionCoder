@@ -93,14 +93,26 @@ export interface MessageStoreApi {
   clearPending: (kind?: StoreMsg['kind']) => void
   dropPending: (entityId: string) => void
   reset: () => void
+  subscribe: (listener: () => void) => () => void
 }
 
 export function useMessageStore(): MessageStoreApi {
   const msgsRef = useRef<Map<string, StoreMsg>>(new Map())
   const aliasRef = useRef<Map<string, string>>(new Map())
   const [version, setVersion] = useState(0)
+  const listenersRef = useRef(new Set<() => void>())
 
-  const bump = useCallback(() => setVersion((v) => v + 1), [])
+  const bump = useCallback(() => {
+    setVersion((v) => v + 1)
+    for (const listener of [...listenersRef.current]) listener()
+  }, [])
+
+  const subscribe = useCallback((listener: () => void) => {
+    listenersRef.current.add(listener)
+    return () => {
+      listenersRef.current.delete(listener)
+    }
+  }, [])
 
   const upsertPending = useCallback((patch: PendingPatch) => {
     const map = msgsRef.current
@@ -213,10 +225,12 @@ export function useMessageStore(): MessageStoreApi {
 
   const dropPending = useCallback((entityId: string) => {
     const map = msgsRef.current
-    const key = aliasRef.current.get(entityId) ?? entityId
+    const alias = aliasRef.current
+    const key = alias.get(entityId) ?? alias.get(`th:${entityId}`) ?? entityId
     if (map.get(key)?.state === 'pending') {
       map.delete(key)
-      aliasRef.current.delete(entityId)
+      alias.delete(entityId)
+      alias.delete(`th:${entityId}`)
       bump()
     }
   }, [bump])
@@ -245,6 +259,6 @@ export function useMessageStore(): MessageStoreApi {
     return max
   })()
 
-  return useMemo(() => ({messages, lastSeq, upsertPending, confirm, loadPage, prependPage, clearPending, dropPending, reset}),
-      [messages, lastSeq, upsertPending, confirm, loadPage, prependPage, clearPending, dropPending, reset])
+  return useMemo(() => ({messages, lastSeq, upsertPending, confirm, loadPage, prependPage, clearPending, dropPending, reset, subscribe}),
+      [messages, lastSeq, upsertPending, confirm, loadPage, prependPage, clearPending, dropPending, reset, subscribe])
 }

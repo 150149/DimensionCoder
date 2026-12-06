@@ -44,6 +44,10 @@ class _StepGracefulFinish(Exception):
     pass
 
 
+class _StepSuperseded(Exception):
+    pass
+
+
 class _StepGracefulDrain(Exception):
 
     def __init__(self, step_id: str) -> None:
@@ -92,6 +96,10 @@ def _count_tokens(msgs: List[dict]) -> Optional[int]:
         return None
 
 
+async def _count_tokens_async(msgs: List[dict]) -> Optional[int]:
+    return await asyncio.to_thread(_count_tokens, msgs)
+
+
 
 
 def _tool(name: str, description: str, properties: dict, required: Optional[list] = None) -> dict:
@@ -110,7 +118,7 @@ def _tool(name: str, description: str, properties: dict, required: Optional[list
 
 _TOOL_LIST_DIR = _tool("dcflow_list_dir", "列出目录中的文件和子目录",
       {"dir_path": {"type": "string", "description": "路径，默认 '.'"}})
-_TOOL_READ_FILE = _tool("dcflow_read_file", "读取文件内容（可用 start_line/end_line 按行范围分段读取，单次上限 30000 字符）",
+_TOOL_READ_FILE = _tool("dcflow_read_file", "读取文件内容（单次上限 30000 字符）",
       {"file_path": {"type": "string"},
        "start_line": {"type": "integer", "description": "起始行号（含），从 1 开始，默认 1"},
        "end_line": {"type": "integer", "description": "结束行号（含），默认到文件末尾"}},
@@ -121,7 +129,8 @@ _EXEC_TOOLS: list[dict] = [
     dict(_TOOL_READ_FILE),
     _tool("dcflow_write_file", "写入/覆盖文件（**一次写完整内容**：不要先写框架再分多次补写；"
           "同一文件有多处改动时合并到一次调用，或改用 dcflow_run_code 在一段代码里"
-          "读全文→批量替换→写回）",
+          "读全文→批量替换→写回）。**临时脚本、日志和临时结果请写入 .dc_tmp**"
+          "（放 `.dc_tmp/<任务ID>/<步骤ID>/artifacts/`，不要写到项目根目录）",
           {"file_path": {"type": "string"}, "content": {"type": "string"}},
           ["file_path", "content"]),
     _tool("dcflow_edit_file", "精准替换文件文本：old_string 必须精确匹配文件中的唯一片段；"
@@ -142,7 +151,7 @@ _EXEC_TOOLS: list[dict] = [
            "description": {"type": "string", "description": "一句话说明这段代码要干什么——落库与上下文压缩后的历史摘要只用它，务必写清（如「统计 0x401000 的全部交叉引用」）"},
            "timeout_seconds": {"type": "integer", "description": "超时秒数，默认 60；超时后代码进程及其全部子进程会被强制终止，返回已捕获输出尾部"}},
           ["code", "description"]),
-    _tool("dcflow_read_doc", "读取知识库文档（filename=\"list\" 返回全部可用文档清单；文档目录: .github/docs、.github/instructions、docs）",
+    _tool("dcflow_read_doc", "读取知识库文档（filename=\"list\" 返回全部可用文档清单）",
           {"filename": {"type": "string"}}, ["filename"]),
     _tool("dcflow_step_done", "标记步骤完成，完成所有工作后必须调用（summary 写结论，自动挂到当前步骤）。完成声明必须结构化：携带 completion 四态——done/verified 至少一项，或显式声明 unfinished/blocked；blocked 需写明 tried 失败证据与 variants_left 未尝试变体清单（存在未尝试变体不得以受阻为由结束）。unfinished 只写**本步骤职责范围内**尚未完成的事项（不属于本步骤的后续工作写进 summary 建议，不要进 unfinished）",
           {"summary": {"type": "string",
@@ -272,15 +281,21 @@ _REVERSE_TOOLS: list[dict] = [
 _REVERSE_TOOLS = _REVERSE_TOOLS + [dict(t) for t in _EXEC_TOOLS]
 
 _MONITOR_TOOLS: list[dict] = [
-    _tool("dcflow_list_steps", "查看 Task 所有步骤状态（无需传任务，自动归属当前任务）",
+    _tool("dcflow_list_steps", "查看 Task 所有步骤状态",
           {}),
     _tool("dcflow_adjust_flow",
-          "修改流程: skip/add/remove/reorder/mark_complete（无需传任务，自动归属当前任务）。注意: steps_json 必须为步骤对象数组（JSON 数组，禁止字符串形式——字符串内层转义易错导致步骤丢失）",
-          {"action": {"type": "string"},
+          "修改流程: skip/add/remove/reorder/mark_complete。"
+          "skip/remove 不可命中正在运行的步骤（等它完成或停止后再操作）。"
+          "注意: steps_json 必须为步骤对象数组（JSON 数组，禁止字符串形式——字符串内层转义易错导致步骤丢失）",
+          {"action": {"type": "string",
+                      "enum": ["no_change", "skip_steps", "add_steps",
+                               "remove_steps", "reorder_steps", "mark_complete"]},
            "step_ids": {"description": "步骤ID列表，逗号分隔字符串或字符串数组",
                         "oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
-           "steps_json": {"description": "新增步骤的JSON对象数组，每个元素含 step_id/title/description/required/parallel_with/human_attention/type 等字段（human_attention=gate 可插入人工审批步骤；模型档位由系统按类型决定，无需指定）；每个元素可带 after_step_id 指定插入到该步骤之后（优先于顶层 after_step_id；不传则跟随同批次上一个新步骤之后，批次首步按顶层/默认位置）",
-                          "type": "array", "items": {"type": "object"}},
+           "steps_json": {"description": "新增步骤的JSON对象数组，每个元素必须含 step_id/title/description（非空，缺一报错）；可选 required/parallel_with/human_attention/type 等字段（human_attention=gate 可插入人工审批步骤；模型档位由系统按类型决定，无需指定）；每个元素可带 after_step_id 指定插入到该步骤之后（优先于顶层 after_step_id；不传则跟随同批次上一个新步骤之后，批次首步按顶层/默认位置）",
+                          "type": "array",
+                          "items": {"type": "object",
+                                    "required": ["step_id", "title", "description"]}},
            "after_step_id": {"description": "新增步骤统一插入到该步骤之后（可省略；steps_json 元素内嵌的 after_step_id 优先；不传则追加末尾真实步骤之后、review 之前）",
                               "type": "string"},
            "order_json": {"description": "步骤ID顺序数组或JSON字符串",
@@ -293,6 +308,23 @@ _MONITOR_TOOLS: list[dict] = [
           {"summary": {"type": "string"}}),
 ]
 
+def _compose_tools(base: list[dict], *,
+                   remove: tuple[str, ...] = (),
+                   replace: dict[str, dict] | None = None,
+                   append: list[dict] | None = None) -> list[dict]:
+    replace = replace or {}
+    out: list[dict] = []
+    for t in base:
+        name = t["function"]["name"]
+        if name in remove:
+            continue
+        out.append(dict(replace[name]) if name in replace else dict(t))
+    out.extend(dict(t) for t in (append or []))
+    return out
+
+
+_INITIAL_MONITOR_TOOLS: list[dict] = _compose_tools(
+    _MONITOR_TOOLS, remove=("dcflow_adjust_flow",))
 _TOOL_STEP_DONE_GATE = _tool("dcflow_step_done",
       "提交审批请求，整理完方案文档后必须调用（summary 写一句话结论，自动挂到当前步骤）。"
       "必须携带 approval 参数：options（供人类点选的决策选项）+ doc_path（方案文档"
@@ -314,7 +346,7 @@ _TOOL_STEP_DONE_GATE = _tool("dcflow_step_done",
       ["summary", "approval"])
 
 _GATE_TOOLS: list[dict] = [
-    _tool("dcflow_read_file", "读取项目文件（可用 start_line/end_line 按行范围分段读取，单次上限 30000 字符）",
+    _tool("dcflow_read_file", "读取项目文件（单次上限 30000 字符）",
           {"file_path": {"type": "string"},
            "start_line": {"type": "integer", "description": "起始行号（含），从 1 开始，默认 1"},
            "end_line": {"type": "integer", "description": "结束行号（含），默认到文件末尾"}},
@@ -327,7 +359,7 @@ _GATE_TOOLS: list[dict] = [
           {"filename": {"type": "string"}}, ["filename"]),
     _tool("dcflow_list_dir", "列出目录",
           {"dir_path": {"type": "string"}}),
-    _tool("dcflow_list_steps", "查看步骤状态（无需传任务，自动归属当前任务）",
+    _tool("dcflow_list_steps", "查看步骤状态",
           {}),
     _TOOL_STEP_DONE_GATE,
 ]
@@ -339,7 +371,7 @@ _RESEARCHER_TOOLS: list[dict] = [
           {"pattern": {"type": "string", "description": "Python 正则（如 r\"def \\w+\"）——不是纯文本，需转义特殊字符"},
            "path_filter": {"type": "string", "description": "相对根目录的子目录/文件路径，默认 '.'（全项目递归）"}},
           ["pattern"]),
-    _tool("dcflow_read_doc", "读取知识库文档（filename=\"list\" 返回全部可用文档清单；文档目录: .github/docs、.github/instructions、docs）",
+    _tool("dcflow_read_doc", "读取知识库文档（filename=\"list\" 返回全部可用文档清单）",
           {"filename": {"type": "string"}}, ["filename"]),
     _tool("dcflow_write_file", "写入/覆盖文件（仅限调研报告等产物，必须写到自己的步骤产物目录 "
           ".dc_tmp/<任务ID>/<步骤ID>/artifacts/ 下，推荐文件名 research-report.md；"
@@ -369,9 +401,9 @@ _RESEARCHER_TOOLS: list[dict] = [
 
 
 _TOOL_ASK_USER = _tool("dcflow_ask_user",
-      "向用户提问以澄清需求（仅需求分析师/计划制定者可用）：一次只问一个关键问题，"
+      "向用户提问以澄清需求：一次只问一个关键问题，"
       "question 写清要确认什么与为什么需要确认；options 可选（给用户点选的方向）。"
-      "调用后步骤暂停等待用户回答，回答会注入对话供你继续；需求已清晰时禁止调用",
+      "需求已清晰时禁止调用",
       {"question": {"type": "string"},
        "options": {"type": "array", "items": {"type": "string"},
                    "description": "可选：供用户点选的方向（不传则用户自由输入）"}},
@@ -411,18 +443,103 @@ _REQUIREMENT_TOOLS: list[dict] = [
     _TOOL_STEP_DONE_WITH_SCORE,
 ]
 
-_PLAN_TOOLS: list[dict] = [*_EXEC_TOOLS, _TOOL_ASK_USER]
+_TOOL_STEP_DONE_PLAN = _tool("dcflow_step_done",
+      "标记规划完成，规划工作全部完成后必须调用（summary 写结论）。"
+      "必须携带 route_files：本次产出的路线文件名清单（每方案一份，命名如 "
+      "方案A-路线.json / 方案B-路线.json，与方案一一对应；第一个为推荐方案）。"
+      "路线文件须已用 dcflow_write_file 写入本步骤产物目录（.dc_tmp/<任务ID>/"
+      "<步骤ID>/artifacts/），系统读取文件校验步骤结构与 M-n 覆盖，校验失败"
+      "会退回让你只重写路线文件（不必重写方案/执行文档）。completion 可选",
+      {"summary": {"type": "string"},
+       "route_files": {"type": "array", "items": {"type": "string"},
+                       "description": "路线文件名清单（文件须已写入本步骤产物目录），顺序：第一个为推荐方案"},
+       "completion": {"type": "object",
+                      "description": "完成声明四态（可选）：规划步骤一般无需 done/verified，确有未完成/受阻时才填",
+                      "properties": {
+                          "done": {"type": "array", "items": {"type": "string"}},
+                          "verified": {"type": "array", "items": {"type": "string"}},
+                          "unfinished": {"type": "array", "items": {"type": "string"}},
+                          "blocked": {"type": "object", "properties": {
+                              "goal": {"type": "string"},
+                              "tried": {"type": "array", "items": {"type": "string"}},
+                              "variants_left": {"type": "array", "items": {"type": "string"}},
+                              "conclusion_level": {"type": "string",
+                                                    "enum": ["implementation", "route"]}}}}}},
+      ["summary", "route_files"])
 
-_TOOL_ASK_USER_SINGLE = _tool("dcflow_ask_user",
-      "向用户提问以澄清需求：一次只问一个关键问题，question 写清要确认什么与"
-      "为什么需要确认；options 可选（给用户点选的方向）。调用后等待用户回答，"
-      "回答会注入对话供你继续；需求已清晰时禁止调用",
-      {"question": {"type": "string"},
-       "options": {"type": "array", "items": {"type": "string"},
-                   "description": "可选：供用户点选的方向（不传则用户自由输入）"}},
-      ["question"])
+_PLAN_TOOLS: list[dict] = [
+    *(dict(t) for t in _EXEC_TOOLS
+      if t["function"]["name"] != "dcflow_step_done"),
+    _TOOL_ASK_USER,
+    _TOOL_STEP_DONE_PLAN,
+]
 
-_SINGLE_CHAT_TOOLS: list[dict] = [*_EXEC_TOOLS, _TOOL_ASK_USER_SINGLE]
+_SINGLE_CHAT_TOOLS: list[dict] = [*_EXEC_TOOLS, _TOOL_ASK_USER]
+
+SUPERAGENT_STEP_ID = "superagent"
+SUPERAGENT_MODE = "superagent"
+_SUPERAGENT_NOTIFIED_ARTIFACT = "superagent_notified"
+
+_SUPERAGENT_ADJUST_FLOW = _tool("dcflow_adjust_flow",
+      "修改流程: skip/add/remove/reorder/mark_complete。"
+      "skip/remove 可命中 pending 或正在运行的步骤。"
+      "步骤全部完成时保持待命，不要主动收尾（任务常驻运行，用户随时可能继续）；"
+      "mark_complete 仅在用户明确要求结束任务时使用。"
+      "注意: steps_json 必须为步骤对象数组（JSON 数组，禁止字符串形式——字符串内层转义易错导致步骤丢失）",
+      {"action": {"type": "string",
+                  "enum": ["no_change", "skip_steps", "add_steps",
+                           "remove_steps", "reorder_steps", "mark_complete"]},
+       "step_ids": {"description": "步骤ID列表，逗号分隔字符串或字符串数组",
+                    "oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+       "steps_json": {"description": "新增步骤的JSON对象数组，每个元素必须含 step_id/title/description（非空，缺一报错）；可选 required/parallel_with/type 等字段（human_attention 一律 none；模型档位由系统按类型决定，无需指定）；每个元素可带 after_step_id 指定插入到该步骤之后（优先于顶层 after_step_id；不传则跟随同批次上一个新步骤之后，批次首步按顶层/默认位置）",
+                      "type": "array",
+                      "items": {"type": "object",
+                                "required": ["step_id", "title", "description"]}},
+       "after_step_id": {"description": "新增步骤统一插入到该步骤之后（可省略；steps_json 元素内嵌的 after_step_id 优先；不传则追加末尾真实步骤之后）",
+                          "type": "string"},
+       "order_json": {"description": "步骤ID顺序数组或JSON字符串",
+                      "oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+       "reasoning": {"type": "string"}},
+      ["action", "reasoning"])
+
+_TOOL_STEP_DONE_SUPERAGENT = _tool("dcflow_step_done",
+      "结束本轮督导进入空闲（summary 写本轮督导结论一句话）。调用后你停下等待，"
+      "下一条步骤完成通知或用户消息会再次唤醒你（对话上下文完整保留）；"
+      "手头的通知/消息全部处理完才调用；任务收尾用 dcflow_adjust_flow 的 "
+      "mark_complete，不是本工具",
+      {"summary": {"type": "string"}})
+
+_TOOL_READ_STEP_MESSAGES = _tool("dcflow_read_step_messages",
+      "读取任意步骤的对话内容。"
+      "分页读取：start 为起始消息序号（从上次返回的 next_seq 继续），limit 为本次条数（单次最多 50）",
+      {"step_id": {"type": "string", "description": "目标步骤 id（dcflow_list_steps 查）"},
+       "start": {"type": "integer", "description": "起始消息序号（含），缺省 0 从头读；续读传上次返回的 next_seq"},
+       "limit": {"type": "integer", "description": "返回条数上限（1~50，超出按 50 截断）"}},
+      ["step_id", "limit"])
+
+_TOOL_SEND_MESSAGE = _tool("dcflow_send_message",
+      "给任意步骤发送消息：执行中/待执行的步骤排队送达"
+      "（不打断执行，下一轮注入；并行步骤同样可发）；已完成的步骤会回退到该步骤续做重跑"
+      "（其后续步骤进度被清理——**慎用**，仅在确需重做时）",
+      {"step_id": {"type": "string", "description": "目标步骤 id（不得是自己）"},
+       "message": {"type": "string", "description": "消息内容（以用户消息身份注入目标步骤对话）"}},
+      ["step_id", "message"])
+
+_TOOL_WAIT_STEP_ROUNDS = _tool("dcflow_wait_step_rounds",
+      "等待某步骤新增执行 n 轮后返回其最后 10 轮对话内容（不足 10 轮有多少返多少）——"
+      "盯正在执行的步骤推进用；步骤提前结束（完成/中断）会立即返回已有内容",
+      {"step_id": {"type": "string", "description": "目标步骤 id"},
+       "n": {"type": "integer", "description": "等待的新增轮数（1~99）"}},
+      ["step_id", "n"])
+
+_SUPERAGENT_TOOLS: list[dict] = _compose_tools(
+    _MONITOR_TOOLS,
+    replace={"dcflow_adjust_flow": _SUPERAGENT_ADJUST_FLOW,
+             "dcflow_step_done": _TOOL_STEP_DONE_SUPERAGENT},
+    append=[_TOOL_ASK_USER, _TOOL_READ_STEP_MESSAGES,
+            _TOOL_SEND_MESSAGE, _TOOL_WAIT_STEP_ROUNDS])
+_SUPERAGENT_ONLY_TOOLS = {"dcflow_read_step_messages", "dcflow_send_message",
+                          "dcflow_wait_step_rounds"}
 
 _ARCHITECT_TOOLS: list[dict] = [
     dict(_TOOL_LIST_DIR),
@@ -441,7 +558,7 @@ _ARCHITECT_TOOLS: list[dict] = [
 ]
 
 _ASK_USER_ONLY = {"dcflow_ask_user"}
-_ASK_USER_TYPES = ("requirement", "plan")
+_ASK_USER_TYPES = ("requirement", "plan", "superagent")
 
 _REVIEW_ARRAY = {"type": "array", "items": {"type": "string"}}
 _TOOL_STEP_DONE_REVIEW = _tool("dcflow_step_done",
@@ -467,13 +584,13 @@ _TOOL_STEP_DONE_PLAN_REVIEW = _tool("dcflow_step_done",
       "必须按分类声明审查发现（每类字符串数组，无内容传空数组 []）："
       "plan_issues = 方案必须修复的缺陷（文档结构缺失/与代码现状不符/用户旅程"
       "未覆盖/验收不可测等——非空即系统自动打回方案设计步骤重做：清单与审查"
-      "报告转交方案设计者，无需你安排后续步骤）；plan_suggestions = 不阻塞"
-      "审批的改进建议（只随报告与 summary 转交，不触发打回）",
+      "报告转交方案设计者，无需你安排后续步骤）；plan_suggestions = 非阻塞"
+      "观察（可传空数组 []；只写在审查报告内，不转交方案设计步骤、不触发打回）",
       {"summary": {"type": "string"},
        "plan_issues": {**_REVIEW_ARRAY,
                        "description": "方案必须修复的缺陷（非空系统自动打回方案设计步骤）"},
        "plan_suggestions": {**_REVIEW_ARRAY,
-                            "description": "不阻塞审批的改进建议（不触发打回）"}},
+                            "description": "非阻塞观察（可传空；不转交方案设计步骤、不触发打回）"}},
       ["summary", "plan_issues", "plan_suggestions"])
 
 _CODE_REVIEW_TOOLS: list[dict] = [
@@ -496,6 +613,15 @@ _ADJUST_FLOW_ACTIONS = {"add_steps", "skip_steps", "remove_steps",
 _NAKED_ADJUST_RE = re.compile(
     r'\{\s*"action"\s*:\s*"(' + "|".join(sorted(_ADJUST_FLOW_ACTIONS)) +
     r')"\s*,')
+
+_HALLUCINATED_ADJUST_TOOLS = {
+    "dcflow_add_steps": "add_steps",
+    "dcflow_skip_steps": "skip_steps",
+    "dcflow_remove_steps": "remove_steps",
+    "dcflow_reorder_steps": "reorder_steps",
+    "dcflow_mark_complete": "mark_complete",
+    "dcflow_no_change": "no_change",
+}
 
 
 def _extract_balanced_json(text: str, start: int) -> int:
@@ -743,14 +869,6 @@ def _parse_text_tool_calls(text: str, task_id: str = "") -> list[dict]:
     return results
 
 
-_EMPTY_NUDGE = ("【系统提示】你上一轮未输出任何内容。"
-                "请基于已有工具结果直接输出本步骤的结论与总结（工作已完成可调用 dcflow_step_done）。")
-
-_SILENT_NUDGE = ("【系统提示】上一轮有输出但没有落到正文，也没有可用的工具调用，"
-                 "流程无法推进（本轮实测：completion={completion} token、"
-                 "思考 {reasoning_chars} 字）。请把结论写进正文，并调用工具推进或用 "
-                 "dcflow_step_done 提交本步骤收尾。")
-
 _KEY_FINDING_RE = re.compile(
     r"(?:关键发现|重大发现|核心发现|突破了|核心突破|关键突破|key\s*findings?)"
     r"\s*[:：]?\s*([^。.\n]+)",
@@ -996,7 +1114,8 @@ class Orchestrator:
 
     MAX_ITERATIONS = 100
     MAX_RETRY = 10
-    EMPTY_NUDGE_MAX = 3
+    EMPTY_RETRY_MAX = int(os.environ.get("DC_EMPTY_RETRY_MAX") or 10)
+    RETRY_BACKOFF_CAP_MS = int(os.environ.get("DC_RETRY_BACKOFF_CAP_MS") or 120000)
     CATCHUP_REPLAY_LIMIT = 500
     _ABORT_WAIT = 10.0
     _ABORT_FORCE_WAIT = 5.0
@@ -1026,10 +1145,14 @@ class Orchestrator:
         self._rewind_restart_tasks: Dict[str, asyncio.Task] = {}
         self._ask_user_answers: Dict[str, asyncio.Event] = {}
         self._ask_user_results: Dict[str, str] = {}
+        self._edit_locks: Dict[str, asyncio.Lock] = {}
+        self._rerun_once_pending: set = set()
         self._queued_user_confirms: Dict[str, dict] = {}
         self._prep_cache: Dict[str, dict] = {}
         self._light_route_avoid: Optional[int] = None
         self._last_saved_round: Dict[str, int] = {}
+        self._step_lease: Dict[str, int] = {}
+        self._executing: set = set()
         self._step_t0: Dict[str, float] = {}
         self._step_run_accounted: Dict[str, float] = {}
         self._initial_orchestrating: set = set()
@@ -1041,6 +1164,12 @@ class Orchestrator:
         self._mid_round_user_seqs: Dict[str, list] = {}
         self._step_live: Dict[Tuple[str, str], dict] = {}
         self._compress_requests: set = set()
+        self._superagent_tasks: Dict[str, asyncio.Task] = {}
+        self._superagent_wake: Dict[str, asyncio.Event] = {}
+        self._superagent_cancel_events: Dict[str, asyncio.Event] = {}
+        self._superagent_running: Dict[str, bool] = {}
+        self._superagent_step_notify: Dict[str, asyncio.Event] = {}
+        self._superagent_wake_once: set = set()
 
 
     def is_running(self, task_id: str) -> bool:
@@ -1054,7 +1183,7 @@ class Orchestrator:
             task = await self._storage.get_task(task_id, include_hidden=True)
             if not task:
                 return False
-            if task.get("mode") == "single":
+            if task.get("mode") in ("single", SUPERAGENT_MODE):
                 return False
             if task.get("steps"):
                 return False
@@ -1067,6 +1196,10 @@ class Orchestrator:
     async def start_task(self, task_id: str) -> None:
         if self._running.get(task_id, False):
             if not self._cancelled.get(task_id, False):
+                return
+            if self._cancel_kind.get(task_id) == "force_inject":
+                logger.info(f"[DC:orch] start_task: force_inject pending for task "
+                            f"{task_id} — loop alive, skip zombie wait")
                 return
             logger.warning(f"[DC:orch] zombie running for task {task_id} (cancelled), "
                            f"waiting for previous loop to exit before restart")
@@ -1090,17 +1223,155 @@ class Orchestrator:
         self._cancel_events.pop(task_id, None)
         loop_task = asyncio.create_task(self._run_loop(task_id))
         self._loop_tasks[task_id] = loop_task
+        try:
+            _t_sa = await self._storage.get_task(task_id)
+            if _t_sa and _t_sa.get("mode") == SUPERAGENT_MODE \
+                    and _t_sa.get("status") not in ("completed", "abandoned"):
+                await self._ensure_superagent_runner(task_id)
+                self._wake_superagent(task_id)
+        except Exception:  # noqa: BLE001
+            logger.exception(f"[DC:superagent] ensure runner failed task={task_id}")
+
+    async def insert_planned_steps(self, task_id: str, plan_step_id: str,
+                                   option_hint: str = "",
+                                   after_step_id: Optional[str] = None) -> str:
+        from ..step_context import get_step_temp_dir
+        raw = await self._storage.get_artifact(task_id, "_flow", "planned_routes")
+        if not raw or not raw.get("content"):
+            return ""
+        try:
+            reg = json.loads(raw["content"])
+        except (ValueError, TypeError):
+            logger.warning(f"[DC:route] planned_routes broken for task={task_id}")
+            return ""
+        if not isinstance(reg, dict):
+            return ""
+        reg_plan = str(reg.get("plan_step") or "")
+        if plan_step_id:
+            if reg_plan != plan_step_id:
+                return ""
+        elif reg_plan:
+            plan_step_id = reg_plan
+        else:
+            return ""
+        files = [str(f) for f in (reg.get("files") or []) if str(f).strip()]
+        if not files:
+            return ""
+        chosen = files[0]
+        _m = re.search(r"方案([A-Za-z])", option_hint or "")
+        if _m:
+            _want = f"方案{_m.group(1)}-路线"
+            for f in files:
+                if f.startswith(_want):
+                    chosen = f
+                    break
+        else:
+            _m2 = re.search(r"选项\s*([A-Za-z])", option_hint or "")
+            if _m2:
+                _idx = ord(_m2.group(1).upper()) - ord("A")
+                if 0 <= _idx < len(files):
+                    chosen = files[_idx]
+        art_dir = os.path.join(get_step_temp_dir(task_id, plan_step_id), "artifacts")
+        route_path = os.path.join(art_dir, os.path.basename(chosen))
+        try:
+            with open(route_path, "r", encoding="utf-8", errors="replace") as f:
+                route = json.load(f)
+        except (OSError, ValueError, TypeError) as e:
+            logger.warning(f"[DC:route] read route failed task={task_id} "
+                           f"file={chosen}: {e}")
+            return ""
+        steps = route.get("steps") if isinstance(route, dict) else None
+        if not isinstance(steps, list) or not steps:
+            return ""
+        task = await self._storage.get_task(task_id, include_hidden=True)
+        existing = {s.get("step_id"): s for s in (task or {}).get("steps", [])}
+        batch_art = await self._storage.get_artifact(task_id, "_flow", "planner_batch")
+        batch_map: dict = {}
+        if batch_art and batch_art.get("content"):
+            try:
+                batch_map = json.loads(batch_art["content"]) or {}
+            except (ValueError, TypeError):
+                batch_map = {}
+        old_ids = list((batch_map.get(plan_step_id) or {}).get("ids") or [])
+        _old_rows = [existing[sid] for sid in old_ids if sid in existing]
+        if old_ids and (len(_old_rows) != len(old_ids)
+                        or any(s.get("status") != "pending" for s in _old_rows)):
+            logger.info(f"[DC:route] batch already in flight "
+                        f"(missing/non-pending members) — skip insert "
+                        f"task={task_id} plan={plan_step_id}")
+            return ""
+        removable = [sid for sid in old_ids
+                     if sid in existing
+                     and existing[sid].get("status") != "completed"]
+        if removable:
+            await self._storage.remove_steps(task_id, removable)
+            for sid in removable:
+                existing.pop(sid, None)
+            logger.info(f"[DC:route] replace old batch task={task_id} "
+                        f"plan={plan_step_id} removed={removable}")
+        new_steps = []
+        skipped_ids = []
+        for st in steps:
+            if not isinstance(st, dict):
+                continue
+            sid = str(st.get("step_id") or "").strip()
+            if not sid or sid in existing:
+                skipped_ids.append(sid)
+                continue
+            stype = str(st.get("type") or "executor")
+            new_steps.append({
+                "step_id": sid,
+                "title": str(st.get("title") or sid)[:60],
+                "description": str(st.get("description") or ""),
+                "type": stype,
+                "required": 1 if st.get("required", 1) else 0,
+                "parallel_with": st.get("parallel_with") or None,
+                "human_attention": str(st.get("human_attention") or "none"),
+                "model_tier": _STEP_TYPE_MODEL_TIER.get(stype, "light"),
+            })
+        if skipped_ids:
+            await self._storage.append_event(task_id, {
+                "event_type": "route_insert_skipped", "actor": "system",
+                "content": {"step_ids": skipped_ids,
+                            "reason": "step_id 与现存步骤冲突"},
+            })
+        if not new_steps:
+            return ""
+        await self._storage.add_steps(task_id, new_steps,
+                                      after_step_id=after_step_id)
+        batch_map[plan_step_id] = {
+            "ids": [s["step_id"] for s in new_steps], "file": chosen}
+        await self._storage.save_artifact(
+            task_id, "_flow", "planner_batch",
+            json.dumps(batch_map, ensure_ascii=False), "json")
+        await self._storage.append_event(task_id, {
+            "event_type": "route_inserted", "actor": "system",
+            "content": {"plan_step": plan_step_id, "file": chosen,
+                        "step_ids": [s["step_id"] for s in new_steps],
+                        "option_hint": (option_hint or "")[:200]},
+        })
+        summary = (f"路线 {chosen} → {len(new_steps)} 步"
+                   f"（{new_steps[0]['step_id']}..{new_steps[-1]['step_id']}）")
+        logger.info(f"[DC:route] inserted task={task_id} {summary}")
+        return summary
 
     async def approve_gate_and_run(self, task_id: str, step_id: str, reason: Optional[str] = None) -> None:
         if self._running.get(task_id, False):
             raise OrchestratorBusyError("该步骤正在审查中，请稍后再审批")
         await self._sm.handle_gate(task_id, step_id, "approved", reason or "")
         await self._insert_monitor_step(task_id, step_id)
+        try:
+            await self.insert_planned_steps(task_id, "",
+                                            option_hint=reason or "",
+                                            after_step_id=step_id)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[DC:route] insert on approve failed task={task_id}: {e}")
         await self._sm._resume_after_intervention(task_id)
         await self.start_task(task_id)
 
     async def _resolve_prev_step(self, task_id: str, step_id: str,
-                                 skip_types: tuple = ()) -> Optional[str]:
+                                 skip_types: tuple = (),
+                                 mn_hints: Optional[list] = None) -> Optional[str]:
         from ..prompts.registry import is_hidden_step
         task = await self._storage.get_task(task_id, include_hidden=True)
         cur = next((s for s in (task or {}).get("steps", [])
@@ -1108,13 +1379,30 @@ class Orchestrator:
         if not cur:
             return None
         cur_order = cur.get("sort_order", 0)
+        candidates = [s for s in (task or {}).get("steps", [])
+                      if s.get("sort_order", 0) < cur_order
+                      and not is_hidden_step(s)
+                      and s.get("step_id") != SUPERAGENT_STEP_ID
+                      and s.get("status") != "skipped"
+                      and s.get("type") not in skip_types]
+        if not candidates:
+            return None
+        if mn_hints:
+            wanted = {str(n) for n in mn_hints}
+            best, best_hits = None, 0
+            for s in candidates:
+                desc_mns = set(re.findall(r"M-(\d+)",
+                                          str(s.get("description") or "")))
+                hits = len(wanted & desc_mns)
+                if hits > best_hits:
+                    best, best_hits = s, hits
+            if best is not None:
+                logger.info(f"[DC:orch] rewind target by M-n attribution: "
+                            f"{best.get('step_id')} ({best_hits}/{len(wanted)} hits)")
+                return best.get("step_id")
         prev, prev_order = None, None
-        for s in (task or {}).get("steps", []):
+        for s in candidates:
             order = s.get("sort_order", 0)
-            if order >= cur_order or is_hidden_step(s) \
-                    or s.get("status") == "skipped" \
-                    or s.get("type") in skip_types:
-                continue
             if prev is None or order > prev_order:
                 prev, prev_order = s.get("step_id"), order
         return prev
@@ -1134,12 +1422,27 @@ class Orchestrator:
         })
         await self._sm.reset_flow_from_step(task_id, prev)
         await self._sm.handle_step_intervention(task_id, prev, "send", f"【审批拒绝】{reason}")
+        try:
+            _t_rej = await self._storage.get_task(task_id)
+            if _t_rej and _t_rej.get("mode") == SUPERAGENT_MODE:
+                await self._notify_superagent_event(
+                    task_id,
+                    f"【审批拒绝】用户拒绝了 {step_id} 的审批，已回退到 {prev} 重做"
+                    f"（拒绝理由：{str(reason)[:150]}）。流程将自动继续。")
+        except Exception:  # noqa: BLE001
+            logger.warning(f"[DC:superagent] gate-reject notify failed task={task_id}")
         await self.start_task(task_id)
 
     async def rewind_code_review(self, task_id: str, step_id: str, reason: str,
                                  summary: str = "",
                                  exec_findings: Optional[dict] = None) -> str:
-        prev = await self._resolve_prev_step(task_id, step_id)
+        _mn_hints: list = []
+        if exec_findings:
+            for items in exec_findings.values():
+                for it in (items or []):
+                    _mn_hints.extend(re.findall(r"M-(\d+)", str(it)))
+        prev = await self._resolve_prev_step(task_id, step_id,
+                                             mn_hints=_mn_hints or None)
         if not prev:
             raise ValueError("前面没有可回退的步骤，无法打回审查")
         from ..step_context import get_step_temp_dir
@@ -1168,6 +1471,15 @@ class Orchestrator:
             await self._storage.remove_steps(task_id, zombies)
         await self._sm.reset_flow_from_step(task_id, prev)
         await self._sm.handle_step_intervention(task_id, prev, "send", msg)
+        try:
+            _t_rw = await self._storage.get_task(task_id)
+            if _t_rw and _t_rw.get("mode") == SUPERAGENT_MODE:
+                await self._notify_superagent_event(
+                    task_id,
+                    f"【审查打回】{step_id} 审查结论 BLOCKED，已自动打回 {prev} 重做"
+                    f"（审查详情: dcflow_read_step_messages(\"{step_id}\"））")
+        except Exception:  # noqa: BLE001
+            logger.warning(f"[DC:superagent] code-review rewind notify failed task={task_id}")
         self._rewind_restarts[task_id] = step_id
         return (f"✓ 审查结论已提交（BLOCKED）——已打回到 {prev}，摘要与报告文件已转交，"
                 f"流程将自动重做"
@@ -1204,28 +1516,58 @@ class Orchestrator:
         from ..step_context import get_step_temp_dir
         artifacts_dir = os.path.join(get_step_temp_dir(task_id, step_id), "artifacts")
         names = os.listdir(artifacts_dir) if os.path.isdir(artifacts_dir) else []
-        report_names = [n for n in names if n == "plan_review.md"] \
-            or [n for n in sorted(names)
-                if n.endswith(".md") and not n.startswith("_")]
-        files = [f".dc_tmp/{task_id}/{step_id}/artifacts/{n}" for n in report_names]
+        archived_paths = []
+        report_names = [n for n in sorted(names)
+                        if n.endswith(".md") and not n.startswith("_")]
+        for n in report_names:
+            k = 1
+            archived = f"_archived_plan_review_{k}.md"
+            while archived in names:
+                k += 1
+                archived = f"_archived_plan_review_{k}.md"
+            try:
+                os.rename(os.path.join(artifacts_dir, n),
+                          os.path.join(artifacts_dir, archived))
+                names.append(archived)
+                archived_paths.append(
+                    f".dc_tmp/{task_id}/{step_id}/artifacts/{archived}")
+            except OSError as e:  # noqa: BLE001
+                logger.warning(f"[DC:orch] archive plan_review failed "
+                               f"task={task_id} file={n}: {e}")
+        files = archived_paths
         msg = f"【方案审查打回】{reason}"
         if summary:
             msg += f"\n\n## 审查结论摘要\n{summary}"
         if issues:
             msg += ("\n\n## 方案必须修复的缺陷（逐条）\n"
                     + "\n".join(f"- {i}" for i in issues))
-        if suggestions:
-            msg += ("\n\n## 改进建议（不阻塞，可一并处置）\n"
-                    + "\n".join(f"- {i}" for i in suggestions))
         if files:
-            msg += ("\n\n## 审查报告文件（已保留，可用 dcflow_read_file 读取）\n"
+            msg += ("\n\n## 审查报告文件（上一轮，已归档；修复参考用 dcflow_read_file 读取）\n"
                     + "\n".join(f"- {p}" for p in files))
         zombies = await self._collect_stale_review_steps(
             task_id, target, step_id, review_type=STEP_TYPE_PLAN_REVIEW)
         if zombies:
             await self._storage.remove_steps(task_id, zombies)
+        try:
+            prev_sum = await self._storage.get_artifact(task_id, target, "summary")
+            if prev_sum and prev_sum.get("content"):
+                await self._storage.save_artifact(
+                    task_id, target, "summary_prev",
+                    str(prev_sum["content"]), "text")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[DC:orch] archive summary_prev failed "
+                           f"task={task_id} step={target}: {e}")
         await self._sm.reset_flow_from_step(task_id, target)
         await self._sm.handle_step_intervention(task_id, target, "send", msg)
+        try:
+            _t_prw = await self._storage.get_task(task_id)
+            if _t_prw and _t_prw.get("mode") == SUPERAGENT_MODE:
+                await self._notify_superagent_event(
+                    task_id,
+                    f"【方案审查打回】{step_id} 发现必须修复的方案缺陷，已自动打回 "
+                    f"{target} 重做（审查详情: dcflow_read_step_messages(\"{step_id}\"））")
+        except Exception:  # noqa: BLE001
+            logger.warning(f"[DC:superagent] plan-review rewind notify failed task={task_id}")
         self._rewind_restarts[task_id] = step_id
         return (f"✓ 方案审查结论已提交（BLOCKED）——已打回到 {target}，"
                 f"问题清单与报告文件已转交，流程将自动重做"
@@ -1250,7 +1592,8 @@ class Orchestrator:
     async def stop_task(self, task_id: str, level: str = "user") -> None:
         self._cancel_kind[task_id] = "stop"
         await self.abort(task_id)
-        task = await self._storage.get_task(task_id)
+        await self.abort_superagent(task_id)
+        task = await self._storage.get_task(task_id, include_hidden=True)
         if not task:
             return
         for s in task.get("steps", []):
@@ -1258,6 +1601,139 @@ class Orchestrator:
                 await self._sm.advance_step(task_id, s["step_id"], "stopped")
                 break
         await self._sm.pause_task(task_id)
+
+    def request_manual_continue(self, task_id: str, step_id: str) -> None:
+        self._rerun_once_pending.add(f"{task_id}:{step_id}")
+
+    async def edit_user_message(self, task_id: str, step_id: str,
+                                seq: int, content: str,
+                                entity_id: Optional[str] = None) -> dict:
+        from ..prompts.registry import is_hidden_step
+        content = (content or "").strip()
+        if not content:
+            raise ValueError("编辑内容不能为空")
+        lock = self._edit_locks.setdefault(task_id, asyncio.Lock())
+        if lock.locked():
+            raise OrchestratorBusyError("编辑进行中，请稍后再试")
+        async with lock:
+            task = await self._storage.get_task(task_id, include_hidden=True)
+            if not task:
+                raise ValueError(f"任务不存在: {task_id}")
+            _sa_edit_probe = bool(task.get("mode") == SUPERAGENT_MODE
+                                  and step_id == SUPERAGENT_STEP_ID)
+            if _sa_edit_probe and task.get("status") not in ("active", "paused"):
+                await self._storage.update_task(task_id, {"status": "active"})
+                task["status"] = "active"
+                logger.info(f"[DC:superagent] task {task_id} reopened by "
+                            f"user edit (was {task.get('status')})")
+            if task.get("status") not in ("active", "paused"):
+                raise ValueError("任务已结束，不能编辑消息")
+            step = next((s for s in task.get("steps", [])
+                         if s.get("step_id") == step_id), None)
+            if not step:
+                raise ValueError(f"步骤不存在: {step_id}")
+            is_sa_edit = bool(task.get("mode") == SUPERAGENT_MODE
+                              and step_id == SUPERAGENT_STEP_ID)
+            if is_hidden_step(step) and not is_sa_edit:
+                raise ValueError("该步骤不支持编辑消息")
+            is_single = bool(task.get("mode") == "single")
+            status = step.get("status")
+            if (status == "skipped"
+                    or (status == "completed" and not is_single and not is_sa_edit)):
+                raise ValueError("已完成的步骤不能编辑消息")
+            allowed = ("active", "stopped", "pending", "completed") \
+                if (is_single or is_sa_edit) else ("active", "stopped")
+            if status not in allowed:
+                raise ValueError(f"步骤当前状态（{status}）不支持编辑")
+            if (self._running.get(task_id, False) and status != "active"
+                    and not is_sa_edit):
+                task_paused_wait = (task.get("status") == "paused"
+                                    and status == "stopped")
+                if not task_paused_wait:
+                    raise ValueError("任务正在执行其他步骤，不能编辑该步骤消息")
+            self._rewind_restarts.pop(task_id, None)
+            if is_sa_edit:
+                await self.abort_superagent(task_id)
+            elif self._running.get(task_id, False):
+                await self.abort(task_id)
+                await self.wait_stopped(task_id)
+                if self._running.get(task_id, False):
+                    raise ValueError("任务忙（执行循环未退出），请稍后再试")
+            rows = await self._storage.get_step_messages(task_id, step_id)
+            row = next((r for r in rows if r.get("seq") == seq), None)
+            if row is None and entity_id:
+                row = next((r for r in rows if r.get("entity_id") == entity_id), None)
+                if row is not None:
+                    seq = int(row["seq"])
+                    logger.info(f"[DC:orch] edit seq re-anchored by entity_id "
+                                                               f"→ seq={seq} step={step_id}")
+            if not row:
+                raise ValueError(f"消息不存在: seq={seq}")
+            if row.get("role") != "user":
+                raise ValueError("该消息不可编辑（仅用户消息支持编辑）")
+            if is_single or is_sa_edit:
+                first_user_seq = next(
+                    (int(r["seq"]) for r in rows if r.get("role") == "user"), None)
+                if first_user_seq is not None and seq == first_user_seq:
+                    raise ValueError("首句（任务描述）不可编辑")
+            self._ask_user_answers.pop(task_id, None)
+            self._ask_user_results.pop(task_id, None)
+            try:
+                await self._storage.save_artifact(
+                    task_id, step_id, "question", "", "json")
+            except Exception:  # noqa: BLE001
+                pass
+            removed = await self._storage.truncate_step_messages_after(
+                task_id, step_id, seq)
+            if not await self._storage.update_step_message_content(
+                    task_id, step_id, seq, content):
+                raise ValueError(f"消息更新失败: seq={seq}")
+            await self._clear_compress_points(task_id, step_id)
+            await self._clear_last_prompt_tokens(task_id, step_id)
+            try:
+                async with self._storage.intervention_lock(task_id, step_id):
+                    await self._storage.save_artifact(
+                        task_id, step_id, "intervention", "[]", "json")
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                await self._storage.delete_artifacts(
+                    task_id, step_id, "summary")
+            except Exception:  # noqa: BLE001
+                pass
+            self._clear_step_live(task_id, step_id)
+            self._queued_user_confirms.pop(f"{task_id}:{step_id}", None)
+            if is_single or is_sa_edit:
+                if status == "completed":
+                    await self._sm.reset_step_for_continuation(
+                        task_id, step_id, "用户编辑消息重跑")
+                elif is_sa_edit and status == "stopped":
+                    await self._sm.reset_step_for_continuation(
+                        task_id, step_id, "用户编辑消息续接")
+                elif await self._step_is_active(task_id, step_id):
+                    await self._sm.advance_step(task_id, step_id, "pending")
+                self._rerun_once_pending.add(f"{task_id}:{step_id}")
+                if is_sa_edit:
+                    self._superagent_wake_once.add(task_id)
+                if task.get("status") == "paused":
+                    await self._storage.update_task(task_id, {
+                        "status": "active", "pause_level": None})
+                    await self._publish_task_updated(task_id)
+            else:
+                await self._sm.resume_step(task_id, step_id)
+            try:
+                await self._storage.append_event(task_id, {
+                    "event_type": "message_edited", "step_id": step_id,
+                    "actor": "user",
+                    "content": json.dumps(
+                        {"seq": seq, "removed": removed,
+                         "content_len": len(content)}, ensure_ascii=False)})
+            except Exception:  # noqa: BLE001
+                pass
+            self._publish(task_id, "messagesTruncated",
+                          {"stepId": step_id, "keptSeq": seq})
+            await self.start_task(task_id)
+            return {"status": "ok", "seq": seq, "removed": removed}
 
     async def abort(self, task_id: str, kind: Optional[str] = None) -> None:
         if kind is not None:
@@ -1272,6 +1748,14 @@ class Orchestrator:
         if ask_evt is not None:
             self._ask_user_results[task_id] = ""
             ask_evt.set()
+        if self._cancel_kind.get(task_id) == "force_inject":
+            try:
+                from .. import rest_api
+                await rest_api.kill_task_cmds(task_id)
+            except Exception:  # noqa: BLE001
+                pass
+            logger.info(f"[DC:orch] abort(force_inject) signal-only for task {task_id}")
+            return
         try:
             from .. import rest_api
             await rest_api.kill_task_cmds(task_id)
@@ -1292,6 +1776,16 @@ class Orchestrator:
             if not self._running.get(task_id, False):
                 return
             await asyncio.sleep(0.2)
+
+    def _consume_force_inject(self, task_id: str) -> bool:
+        if self._cancel_kind.get(task_id) == "force_inject":
+            self._cancelled[task_id] = False
+            self._cancel_kind[task_id] = None
+            ev = self._cancel_events.get(task_id)
+            if ev is not None:
+                ev.clear()
+            return True
+        return False
 
 
     def _step_is_review_kind(self, step_id: str, step_type: str = "") -> bool:
@@ -1368,7 +1862,189 @@ class Orchestrator:
                     step_type, "light"),
                 "step_title": step_id}
 
+
+    _ROUTING_FLOW_RE = re.compile(r'\{\s*"flow"\s*:')
+
+    _STANDARD_STEP_REQUIREMENT = {
+        "step_id": "requirement", "title": "需求分析",
+        "type": "requirement", "human_attention": "none", "required": 1,
+        "parallel_with": None, "model_tier": "light",
+        "description": (
+            "阅读任务描述并调用 dcflow_read_doc 查阅相关业务文档，以表格形式列出"
+            "用户旅程——逐条覆盖所有需求场景，每条旅程必须明确入口（触发点）与"
+            "出口（终止点）；需求模糊点逐条向用户提问确认（一次只问一个，清晰则"
+            "不问），收到回答后更新旅程表。产出用户旅程文档（旅程表 + 需求边界 + "
+            "已确认结论）到步骤产物目录，step_done 携带 score 六字段评分（系统"
+            "据此自动决定是否插入架构分析，你不需要也不得自己安排架构步骤）。"),
+    }
+    _STANDARD_STEP_PLAN = {
+        "step_id": "plan", "title": "方案设计",
+        "type": "plan", "human_attention": "none", "required": 1,
+        "parallel_with": None, "model_tier": "power",
+        "description": (
+            "基于前序需求（用户旅程文档为需求权威；有架构方案时严格依据其 AR-n "
+            "约束）设计修改方案：历史计划承接检查（未完成项融入方案处置，不产"
+            "盘点表）→ 现状调研表 → 多方案设计（每方案"
+            "契约文档 + 执行文档，执行文档修改点编 M-n 号、四段式实现级伪代码）"
+            "→ 方案对比与推荐（每方案标注其最优维度）→ 验收表。随后把执行路线"
+            "拆成结构化步骤：每方案写 方案X-路线.json 到本步骤产物目录"
+            "（{\"steps\":[...]}，step_id 用 x-N 前缀，每步 description 引用其"
+            "负责的 M-n 子集并写明验收；无依赖的只读分析类步骤用 parallel_with "
+            "声明并行）。影响改动点范围/接口契约/验收口径的问题一律 dcflow_ask_user "
+            "当面问清后才定稿。step_done 携带 route_files（路线文件名清单，第一个"
+            "为推荐方案）。"),
+    }
+    _STANDARD_STEP_PLAN_REVIEW = {
+        "step_id": "pr-1", "title": "方案审查",
+        "type": "plan_review", "human_attention": "none", "required": 1,
+        "parallel_with": None, "model_tier": "power",
+        "description": (
+            "独立审查 plan 步骤产出的方案文档/契约文档/执行文档/路线文件"
+            "（dcflow_read_file 读步骤产物）：八条语义判据——①需求闭环（用户旅程"
+            "逐条被改动点实际解决）②架构融洽（AR-n 对照/与现有分层模式一致）"
+            "③反补丁（打补丁式方案打回要求重构方案，或确认已给出重构+补丁双方案）"
+            "④副作用预判（影响分析全覆盖、新引入问题有处置）⑤可行性（技术/权限/"
+            "依赖/平台逐条排查）⑥方案可比性（每方案至少一个维度严格最优，全面劣势"
+            "方案不得出现）⑦执行文档零设计（有限口径：双解/断链/外部调用无失败"
+            "去向/状态迁移缺口）⑧路线质量"
+            "（M-n 覆盖/分组内聚/并行合法/验收承接）。产出 plan_review.md 到"
+            "步骤产物目录，step_done 携带 plan_issues（必须修复的缺陷，非空系统"
+            "自动打回 plan 重做）与 plan_suggestions（非阻塞观察，可传空数组，"
+            "不转交方案设计步骤）。"),
+    }
+    _STANDARD_STEP_GATE = {
+        "step_id": "gate", "title": "方案审批",
+        "type": "gate", "human_attention": "gate", "required": 1,
+        "parallel_with": None, "model_tier": "light",
+        "description": (
+            "方案审批 gate：定位 plan 步骤产出的方案文档，step_done 提交 "
+            "approval（options 按方案逐项 + 末尾「拒绝并调整」；doc_path 指向"
+            "方案文档；options 顺序与 route_files 一致）。禁止输出方案正文——"
+            "系统按 doc_path 读文档原文展示，人类批准哪条路线系统就按对应"
+            "路线文件生成执行步骤。"),
+    }
+
+    async def _build_standard_flow(self, task_id: str,
+                                   need_requirement: bool = True) -> str:
+        from ..prompts.registry import is_hidden_step
+        task = await self._storage.get_task(task_id, include_hidden=True)
+        existing = {s.get("step_id") for s in (task or {}).get("steps", [])}
+        skeleton = [self._STANDARD_STEP_PLAN, self._STANDARD_STEP_PLAN_REVIEW,
+                    self._STANDARD_STEP_GATE]
+        if need_requirement:
+            skeleton = [self._STANDARD_STEP_REQUIREMENT] + skeleton
+        new = [dict(s) for s in skeleton if s["step_id"] not in existing]
+        if new:
+            await self._storage.add_steps(task_id, new)
+        return ("standard：" + "→".join(
+            s["step_id"] for s in skeleton) + ("" if new else "（已存在，幂等跳过）"))
+
+    async def _apply_initial_flow_routing(self, task_id: str,
+                                          conversation: list) -> str:
+        task = await self._storage.get_task(task_id, include_hidden=True)
+        real_steps = [s for s in (task or {}).get("steps", [])
+                      if not self._step_is_review_kind(
+                          s.get("step_id", ""), s.get("type", ""))]
+        if real_steps:
+            result = (f"monitor-init 已自建 {len(real_steps)} 个步骤（adjust_flow "
+                      "旧路径），跳过分流")
+            logger.info(f"[DC:orch] initial routing skipped task={task_id}: "
+                        f"{result}")
+            return result
+        routing = None
+        for msg in reversed(conversation or []):
+            if msg.get("role") != "assistant":
+                continue
+            text = str(msg.get("content") or "")
+            m = self._ROUTING_FLOW_RE.search(text)
+            while m:
+                end = _extract_balanced_json(text, m.start())
+                if end > 0:
+                    try:
+                        cand = json.loads(text[m.start():end])
+                        if isinstance(cand, dict) and cand.get("flow"):
+                            routing = cand
+                            break
+                    except (ValueError, TypeError):
+                        pass
+                m = self._ROUTING_FLOW_RE.search(text, m.start() + 1)
+            if routing:
+                break
+        result = ""
+        try:
+            if routing and routing.get("flow") == "simple":
+                steps = routing.get("steps")
+                ok, err = self._validate_simple_steps(task_id, steps)
+                if ok:
+                    await self._storage.add_steps(task_id, steps)
+                    result = (f"simple：{'、'.join(s['step_id'] for s in steps)}"
+                              f"（{len(steps)} 步直通）")
+                else:
+                    result = await self._build_standard_flow(task_id)
+                    result = (f"simple 校验失败（{err}）→ 兜底 {result}")
+            else:
+                need_req = True
+                if isinstance(routing, dict):
+                    need_req = bool(routing.get("requirement", True))
+                result = await self._build_standard_flow(
+                    task_id, need_requirement=need_req)
+                if routing is None:
+                    result = f"分流 JSON 未解析到 → 兜底 {result}"
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[DC:orch] initial routing failed task={task_id}: {e}")
+            result = await self._build_standard_flow(task_id)
+            result = f"路由异常（{e}）→ 兜底 {result}"
+        await self._storage.append_event(task_id, {
+            "event_type": "initial_flow_routing", "actor": "system",
+            "content": {"result": result[:300]},
+        })
+        logger.info(f"[DC:orch] initial routing task={task_id}: {result[:200]}")
+        return result
+
+    def _validate_simple_steps(self, task_id: str, steps: Any) -> tuple:
+        if not isinstance(steps, list) or not steps \
+                or len(steps) > 3:
+            return False, "steps 必须是 1~3 个步骤的数组"
+        ids = set()
+        for i, st in enumerate(steps):
+            if not isinstance(st, dict):
+                return False, f"steps[{i}] 必须是对象"
+            sid = str(st.get("step_id") or "").strip()
+            if not re.match(r"^(step|cr-r)-\d+$", sid):
+                return False, (f"steps[{i}].step_id 必须形如 step-1/cr-r1"
+                               f"（收到 {sid!r}）")
+            if sid in ids:
+                return False, f"step_id 重复 {sid}"
+            ids.add(sid)
+            if not str(st.get("title") or "").strip():
+                return False, f"steps[{i}] ({sid}) 缺 title"
+            if not str(st.get("description") or "").strip():
+                return False, f"steps[{i}] ({sid}) 缺 description（目标/产出/验收）"
+            stype = str(st.get("type") or "executor")
+            if stype not in ("executor", "code_review", "reverse", "researcher"):
+                return False, (f"steps[{i}] ({sid}) type={stype} 不在 simple 白名单"
+                               "（plan/plan_review/gate/requirement/architect 属"
+                               " standard 流）")
+            if str(st.get("human_attention") or "none") == "gate":
+                return False, (f"steps[{i}] ({sid}) simple 流不允许 human_attention="
+                               "gate（需要审批把关的任务走 standard 流）")
+            from ..prompts.registry import is_hidden_step
+            if is_hidden_step({"step_id": sid, "type": stype}):
+                return False, f"steps[{i}] ({sid}) 是系统隐藏类步骤，禁止创建"
+            pw = st.get("parallel_with")
+            if pw is not None and not isinstance(pw, list):
+                return False, f"steps[{i}] ({sid}) parallel_with 必须是数组或 null"
+        for st in steps:
+            for p in (st.get("parallel_with") or []):
+                if p not in ids:
+                    return False, (f"{st.get('step_id')} 的 parallel_with 引用"
+                                   f"不存在的 {p}")
+        return True, ""
+
     async def _ensure_tail_steps(self, task_id: str) -> None:
+        task = await self._storage.get_task(task_id)
+        if task and task.get("mode") in ("single", SUPERAGENT_MODE):
+            return
         conn = await self._storage._get_conn()
         exists = {r["step_id"] for r in conn.execute(
             "SELECT step_id FROM task_steps WHERE task_id = ? "
@@ -1395,9 +2071,14 @@ class Orchestrator:
                 seq = max(seq, int(m.group(1)))
         return f"monitor-{seq + 1}"
 
-    async def _insert_monitor_step(self, task_id: str, step_id: str) -> None:
+    async def _insert_monitor_step(self, task_id: str, step_id: str,
+                                   group_ids: Optional[list] = None) -> None:
         task = await self._storage.get_task(task_id)
         if not task or task.get("status") in ("completed", "abandoned"):
+            return
+        if task.get("mode") == SUPERAGENT_MODE:
+            await self._notify_superagent_step_done(
+                task_id, group_ids or [step_id])
             return
         if task.get("mode") == "single":
             return
@@ -1459,6 +2140,11 @@ class Orchestrator:
         return f"monitor-intervene-{seq + 1}"
 
     async def trigger_monitor(self, task_id: str, reason: str, mode: str = "send") -> None:
+        _tm_task = await self._storage.get_task(task_id)
+        if _tm_task and _tm_task.get("mode") == SUPERAGENT_MODE:
+            logger.info(f"[DC:superagent] trigger_monitor no-op for task {task_id} "
+                        f"(interventions go straight to superagent conversation)")
+            return
         self._cancelled[task_id] = False
         self._cancel_kind[task_id] = None
         self._cancel_events.pop(task_id, None)
@@ -1508,6 +2194,257 @@ class Orchestrator:
         self._cancelled[task_id] = False
         await self.start_task(task_id)
 
+
+    def _wake_superagent(self, task_id: str) -> None:
+        ev = self._superagent_wake.get(task_id)
+        if ev is not None:
+            ev.set()
+
+    async def _ensure_superagent_runner(self, task_id: str) -> None:
+        t = self._superagent_tasks.get(task_id)
+        if t is not None and not t.done():
+            self._wake_superagent(task_id)
+            return
+        self._superagent_cancel_events.setdefault(task_id, asyncio.Event()).clear()
+        self._superagent_wake.setdefault(task_id, asyncio.Event())
+        loop = asyncio.get_running_loop()
+        self._superagent_tasks[task_id] = loop.create_task(
+            self._superagent_runner(task_id))
+        logger.info(f"[DC:superagent] runner started for task {task_id}")
+
+    async def _superagent_runner(self, task_id: str) -> None:
+        sid = SUPERAGENT_STEP_ID
+        last_sig: Optional[str] = None
+        try:
+            while True:
+                if graceful.is_draining():
+                    logger.info(f"[DC:superagent] task {task_id} graceful drain — runner exited")
+                    return
+                task = await self._storage.get_task(task_id, include_hidden=True)
+                if not task or task.get("mode") != SUPERAGENT_MODE:
+                    return
+                if task.get("status") in ("completed", "abandoned"):
+                    logger.info(f"[DC:superagent] task {task_id} terminal — runner exited")
+                    return
+                wake = self._superagent_wake.setdefault(task_id, asyncio.Event())
+                wake.clear()
+                try:
+                    await self._notify_superagent_catchup(task_id)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"[DC:superagent] catchup notify failed task={task_id}: {e}")
+                step_row = self._find_step(task, sid)
+                st_status = (step_row or {}).get("status")
+                if st_status == "stopped":
+                    await wake.wait()
+                    continue
+                if self._superagent_running.get(task_id, False):
+                    await asyncio.sleep(0.5)
+                    continue
+                _sa_once = task_id in self._superagent_wake_once
+                sig = await self._superagent_pending_sig(task_id)
+                if st_status == "pending" and not sig and not _sa_once:
+                    await wake.wait()
+                    continue
+                if sig and sig == last_sig and not _sa_once:
+                    logger.warning(f"[DC:superagent] task {task_id} round did not "
+                                   f"consume pending messages — parking (anti hot-loop)")
+                    await wake.wait()
+                    continue
+                if _sa_once:
+                    self._superagent_wake_once.discard(task_id)
+                self._superagent_cancel_events.setdefault(task_id, asyncio.Event()).clear()
+                self._superagent_running[task_id] = True
+                try:
+                    await self._execute_step(task_id, sid)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001
+                    logger.exception(f"[DC:superagent] round crashed task={task_id}")
+                finally:
+                    self._superagent_running[task_id] = False
+                last_sig = sig
+                try:
+                    await self.start_task(task_id)
+                except Exception:  # noqa: BLE001
+                    pass
+        except asyncio.CancelledError:
+            logger.info(f"[DC:superagent] runner cancelled for task {task_id}")
+            raise
+        finally:
+            self._superagent_running[task_id] = False
+            _cur = asyncio.current_task()
+            if _cur is not None and self._superagent_tasks.get(task_id) is _cur:
+                self._superagent_tasks.pop(task_id, None)
+
+    async def _has_superagent_pending(self, task_id: str) -> bool:
+        return bool(await self._superagent_pending_sig(task_id))
+
+    async def _superagent_pending_sig(self, task_id: str) -> str:
+        try:
+            raw = await self._storage.get_artifact(
+                task_id, SUPERAGENT_STEP_ID, "intervention")
+            content = (raw or {}).get("content") or ""
+            if not content:
+                return ""
+            data = json.loads(content)
+            items = data if isinstance(data, list) else [data]
+            if any(isinstance(iv, dict) and iv.get("message") for iv in items):
+                return content
+            return ""
+        except Exception:  # noqa: BLE001
+            return ""
+
+    async def abort_superagent(self, task_id: str) -> None:
+        ev = self._superagent_cancel_events.setdefault(task_id, asyncio.Event())
+        ev.set()
+        ask_evt = self._ask_user_answers.get(task_id)
+        if ask_evt is not None:
+            self._ask_user_results[task_id] = ""
+            ask_evt.set()
+        deadline = time.monotonic() + self._ABORT_WAIT
+        while time.monotonic() < deadline:
+            if not self._superagent_running.get(task_id, False):
+                return
+            await asyncio.sleep(0.2)
+        logger.warning(f"[DC:superagent] round still running after {self._ABORT_WAIT:g}s "
+                       f"for task {task_id} (wait_step_rounds/to_thread 类长阻塞)")
+
+    def cleanup_superagent(self, task_id: str) -> None:
+        for d in (self._superagent_wake, self._superagent_cancel_events,
+                  self._superagent_running, self._superagent_step_notify):
+            d.pop(task_id, None)
+        _t = self._superagent_tasks.pop(task_id, None)
+        if isinstance(_t, asyncio.Task) and not _t.done():
+            _t.cancel()
+        self._superagent_wake_once.discard(task_id)
+
+    async def _notify_superagent(self, task_id: str, msg: str,
+                                 anchor_step: str = "",
+                                 anchor_ts: Optional[float] = None) -> None:
+        task = await self._storage.get_task(task_id)
+        if not task or task.get("mode") != SUPERAGENT_MODE:
+            return
+        if task.get("status") in ("completed", "abandoned"):
+            return
+        await self._sm.handle_step_intervention(
+            task_id, SUPERAGENT_STEP_ID, "send", msg)
+        if anchor_step:
+            await self._record_superagent_notified(task_id, anchor_step, anchor_ts)
+        self._wake_superagent(task_id)
+        self._superagent_step_notify.setdefault(task_id, asyncio.Event()).set()
+
+    async def _notify_superagent_step_done(self, task_id: str,
+                                           step_ids: list) -> None:
+        task = await self._storage.get_task(task_id, include_hidden=True)
+        if not task or task.get("mode") != SUPERAGENT_MODE:
+            return
+        steps = {s.get("step_id"): s for s in (task.get("steps") or [])}
+        blocks: list[str] = []
+        anchors: dict = {}
+        for sid in step_ids:
+            step = steps.get(sid)
+            if not step or self._step_is_review_kind(sid, step.get("type", "")):
+                continue
+            title = step.get("title") or sid
+            summary = ""
+            try:
+                art = await self._storage.get_artifact(task_id, sid, "summary")
+                summary = str((art or {}).get("content") or "").strip()
+            except Exception:  # noqa: BLE001
+                summary = ""
+            if len(summary) > 800:
+                summary = summary[:800] + "…"
+            block = f"{sid}「{title}」已完成：{summary or '（无 summary）'}"
+            block += f"（完整对话: .dc_tmp/{task_id}/{sid}/conversation.json）"
+            blocks.append(block)
+            try:
+                anchors[sid] = await self._storage.count_step_messages(task_id, sid)
+            except Exception:  # noqa: BLE001
+                anchors[sid] = 0
+        if not blocks:
+            return
+        msg = "【步骤完成】" + "\n".join(blocks)
+        await self._record_superagent_notified(task_id, anchors)
+        await self._notify_superagent(task_id, msg)
+
+    async def _notify_superagent_event(self, task_id: str, msg: str) -> None:
+        await self._notify_superagent(task_id, msg)
+
+    async def _record_superagent_notified(self, task_id: str,
+                                          anchors: dict) -> None:
+        if not anchors:
+            return
+        try:
+            raw = await self._storage.get_artifact(
+                task_id, "_flow", _SUPERAGENT_NOTIFIED_ARTIFACT)
+            data: dict = {}
+            if raw and raw.get("content"):
+                try:
+                    parsed = json.loads(raw["content"])
+                    data = parsed if isinstance(parsed, dict) else {}
+                except (ValueError, TypeError):
+                    data = {}
+            data.update({str(k): int(v) for k, v in anchors.items()})
+            await self._storage.save_artifact(
+                task_id, "_flow", _SUPERAGENT_NOTIFIED_ARTIFACT,
+                json.dumps(data, ensure_ascii=False), "json")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[DC:superagent] record notified anchors failed "
+                           f"task={task_id}: {e}")
+
+    async def _notify_superagent_catchup(self, task_id: str) -> None:
+        task = await self._storage.get_task(task_id, include_hidden=True)
+        if not task or task.get("mode") != SUPERAGENT_MODE:
+            return
+        raw = await self._storage.get_artifact(
+            task_id, "_flow", _SUPERAGENT_NOTIFIED_ARTIFACT)
+        notified: dict = {}
+        if raw and raw.get("content"):
+            try:
+                parsed = json.loads(raw["content"])
+                notified = parsed if isinstance(parsed, dict) else {}
+            except (ValueError, TypeError):
+                notified = {}
+        missing: list[str] = []
+        for s in task.get("steps", []):
+            sid = s.get("step_id", "")
+            if not (s.get("status") == "completed"
+                    and not self._step_is_review_kind(sid, s.get("type", ""))
+                    and sid != SUPERAGENT_STEP_ID):
+                continue
+            try:
+                cnt = await self._storage.count_step_messages(task_id, sid)
+            except Exception:  # noqa: BLE001
+                continue
+            if cnt > int(notified.get(sid) or 0):
+                missing.append(sid)
+        if missing:
+            logger.info(f"[DC:superagent] catchup notify task={task_id} steps={missing}")
+            await self._notify_superagent_step_done(task_id, missing)
+
+    async def _superagent_prep(self, task_id: str) -> dict:
+        from .. import rest_api
+        from ..prompts import load_prompt
+        task = await self._storage.get_task(task_id, include_hidden=True)
+        system_prompt = load_prompt("super-agent")
+        steps = (task or {}).get("steps", [])
+        try:
+            conv_text = await rest_api._monitor_global_assets(
+                self._storage, task_id, "", steps)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[DC:superagent] global assets failed task={task_id}: {e}")
+            conv_text = ""
+        user_context = (
+            f"当前任务: {(task or {}).get('title', '')} "
+            f"(类型: {(task or {}).get('type', '')})\n"
+            f"任务 ID: {task_id}\n"
+            f"- 需求: {(task or {}).get('description', '') or '(无)'}\n\n"
+            f"## 全局编排资产（已内联，无需挖内部文件）\n{conv_text}\n\n"
+        )
+        return {"system_prompt": system_prompt, "step_context": user_context,
+                "model_tier": _STEP_TYPE_MODEL_TIER.get(SUPERAGENT_MODE, "light"),
+                "step_title": "SuperAgent"}
+
     async def get_step_prep(self, task_id: str, step_id: str) -> dict:
         key = f"{task_id}:{step_id}"
         if key in self._prep_cache:
@@ -1521,6 +2458,8 @@ class Orchestrator:
         if task and task.get("mode") == "single" and step_id == "chat":
             prep = {"system_prompt": "", "step_context": "", "messages": [],
                     "model_tier": "light", "step_title": "对话"}
+        elif step_row and step_row.get("type") == SUPERAGENT_MODE:
+            prep = await self._superagent_prep(task_id)
         elif step_row and self._step_is_review_kind(step_id, step_row.get("type", "")):
             prep = await self._monitor_prep(task_id, step_row)
         else:
@@ -1556,7 +2495,13 @@ class Orchestrator:
                     logger.exception(f"[DC:orch] execution loop crashed for task {task_id}: {e}")
                     return
         finally:
-            self._running[task_id] = False
+            _cur_loop = asyncio.current_task()
+            _owner = self._loop_tasks.get(task_id)
+            if _owner is None or _owner is _cur_loop or _owner.done():
+                self._running[task_id] = False
+            else:
+                logger.info(f"[DC:orch] running flag kept for task {task_id} — "
+                            f"loop finally belongs to a superseded loop")
             _cur = asyncio.current_task()
             if _cur is not None and self._loop_tasks.get(task_id) is _cur:
                 self._loop_tasks.pop(task_id, None)
@@ -1585,6 +2530,7 @@ class Orchestrator:
                 logger.info(f"[DC:orch] task {task_id} step {s['step_id']} active → pending (graceful drain)")
 
     async def _execution_loop(self, task_id: str) -> None:
+        from ..prompts.registry import is_virtual_step
         iterations = 0
         while not self._is_cancelled(task_id) and iterations < self.MAX_ITERATIONS:
             iterations += 1
@@ -1603,6 +2549,24 @@ class Orchestrator:
             if status in ("completed", "abandoned"):
                 if status == "abandoned":
                     return
+                if task.get("mode") == "single":
+                    task_h_s = await self._storage.get_task(task_id, include_hidden=True)
+                    hsteps_s = (task_h_s or {}).get("steps", [])
+                    chat_pending = any(s.get("status") == "pending"
+                                       and s.get("step_id") == "chat"
+                                       for s in hsteps_s)
+                    if chat_pending and await self._has_pending_interventions(
+                            task_id, ["chat"]):
+                        logger.info(f"[DC:orch] single task {task_id} completed-status "
+                                    f"but pending chat with unconsumed message — continue")
+                    else:
+                        logger.info(f"[DC:orch] single task {task_id} idle "
+                                    f"(completed status, no pending chat message)")
+                        return
+                if task.get("mode") == SUPERAGENT_MODE:
+                    logger.info(f"[DC:orch] superagent task {task_id} completed "
+                                f"— main loop exiting (no tail chain)")
+                    return
                 task_h = await self._storage.get_task(task_id, include_hidden=True)
                 hsteps = (task_h or {}).get("steps", [])
                 review = next((s for s in hsteps if s.get("step_id") == "review"), None)
@@ -1610,7 +2574,10 @@ class Orchestrator:
                 tail_done = (review and review.get("status") == "completed"
                              and report and report.get("status") == "completed")
                 if tail_done:
-                    if not any(s.get("status") == "pending" for s in hsteps):
+                    if not any(s.get("status") == "pending"
+                               and not is_virtual_step(s.get("step_id", ""))
+                               and s.get("step_id") != SUPERAGENT_STEP_ID
+                               for s in hsteps):
                         return
                     logger.info(f"[DC:orch] task {task_id} completed tail_done but "
                                 f"pending intervene steps — continuing")
@@ -1679,19 +2646,40 @@ class Orchestrator:
             steps = await self._sm.get_next_steps(task_id)
             if not steps:
                 task = await self._storage.get_task(task_id, include_hidden=True)
+                task_status_now = task.get("status")
                 stuck_steps = [s for s in task.get("steps", [])
-                               if s["status"] == "active"]
-                if stuck_steps and task.get("status") == "active":
-                    for s in stuck_steps:
-                        logger.info(f"[DC:orch] resetting stuck active step {s['step_id']} → pending")
-                        await self._sm.advance_step(task_id, s["step_id"], "pending")
-                    continue
+                               if s["status"] == "active"
+                               and s.get("step_id") != SUPERAGENT_STEP_ID
+                               and (task_id, s["step_id"]) not in self._executing]
+                if stuck_steps and task_status_now in ("active", "completed"):
+                    pending_work = any(s.get("status") == "pending"
+                                       and not is_virtual_step(s.get("step_id", ""))
+                                       and s.get("step_id") != SUPERAGENT_STEP_ID
+                                       for s in task.get("steps", []))
+                    if not pending_work:
+                        pending_work = await self._has_pending_interventions(
+                            task_id, [s["step_id"] for s in stuck_steps])
+                    if pending_work:
+                        for s in stuck_steps:
+                            logger.warning(
+                                f"[DC:orch] resetting zombie active step "
+                                f"{s['step_id']} → pending (task status="
+                                f"{task_status_now}, not executing)")
+                            await self._sm.advance_step(task_id, s["step_id"], "pending")
+                        continue
+                    logger.info(f"[DC:orch] task {task_id} has stuck active step(s) "
+                                f"{[s['step_id'] for s in stuck_steps]} but no pending "
+                                f"work — exiting (status={task_status_now})")
                 if task.get("status") == "completed":
+                    logger.info(f"[DC:orch] task {task_id} idle (completed, "
+                                f"no pending steps) — exiting")
                     return
                 if not task.get("steps"):
                     logger.warning(f"[DC:orch] task {task_id} has no steps — ensure monitor-init")
                     await self._ensure_initial_orchestration(task_id)
                     return
+                logger.info(f"[DC:orch] task {task_id} idle (status={task.get('status')}, "
+                            f"no pending/active steps) — exiting")
                 return
 
             first = steps[0]
@@ -1705,7 +2693,6 @@ class Orchestrator:
                             logger.info(f"[DC:parallel] task={task_id} merge {s['step_id']} "
                                         f"into group of {sid0} (parallel_with)")
                             steps.append(s)
-                            break
 
             if first.get("human_attention") == "gate":
                 await self._execute_step(task_id, first["step_id"], is_gate=True)
@@ -1720,6 +2707,13 @@ class Orchestrator:
                 if task_before_pause and task_before_pause.get("auto_approve"):
                     await self._submit_step(task_id, first["step_id"])
                     await self._insert_monitor_step(task_id, first["step_id"])
+                    try:
+                        await self.insert_planned_steps(
+                            task_id, "", option_hint="",
+                            after_step_id=first["step_id"])
+                    except Exception as _e:  # noqa: BLE001
+                        logger.warning(f"[DC:route] insert on auto-approve failed "
+                                       f"task={task_id}: {_e}")
                     logger.info(f"[DC:orch] auto-approve: gate {first['step_id']} "
                                 f"auto-submitted (user delegated decision)")
                     continue
@@ -1747,7 +2741,8 @@ class Orchestrator:
                 logger.info(f"[DC:parallel] task={task_id} group={group_ids[0]} done")
                 if self._is_cancelled(task_id):
                     return
-                await self._insert_monitor_step(task_id, group_ids[-1])
+                await self._insert_monitor_step(task_id, group_ids[-1],
+                                                group_ids=list(group_ids))
             else:
                 await self._execute_step(task_id, group_ids[0])
                 if self._is_cancelled(task_id):
@@ -1755,6 +2750,12 @@ class Orchestrator:
 
         if iterations >= self.MAX_ITERATIONS:
             logger.warning(f"[DC:orch] Max iterations reached for task {task_id}, stopping execution")
+
+    def _is_step_owner(self, task_id: str, step_id: str, epoch: Optional[int]) -> bool:
+        if epoch is None:
+            return True
+        key = f"{task_id}:{step_id}"
+        return self._step_lease.get(key, epoch) == epoch
 
     async def _step_is_active(self, task_id: str, step_id: str) -> bool:
         try:
@@ -1774,6 +2775,20 @@ class Orchestrator:
             logger.info(f"[DC:orch] step={step_id} stop skipped — external already changed state")
 
     async def _execute_step(self, task_id: str, step_id: str, is_gate: bool = False,
+                                skip_monitor: bool = False,
+                                prep_override: Optional[dict] = None,
+                                save_trigger_step: str = "") -> None:
+        key = (task_id, step_id)
+        self._executing.add(key)
+        try:
+            await self._execute_step_impl(task_id, step_id, is_gate=is_gate,
+                                          skip_monitor=skip_monitor,
+                                          prep_override=prep_override,
+                                          save_trigger_step=save_trigger_step)
+        finally:
+            self._executing.discard(key)
+
+    async def _execute_step_impl(self, task_id: str, step_id: str, is_gate: bool = False,
                             skip_monitor: bool = False,
                             prep_override: Optional[dict] = None,
                             save_trigger_step: str = "") -> None:
@@ -1794,6 +2809,15 @@ class Orchestrator:
         is_requirement = _st_type == "requirement"
         is_architect = _st_type == "architect"
         is_single = bool((_t0 or {}).get("mode") == "single" and step_id == "chat")
+        is_superagent = bool((_t0 or {}).get("mode") == SUPERAGENT_MODE
+                             and step_id == SUPERAGENT_STEP_ID)
+
+        _lease_key = f"{task_id}:{step_id}"
+        my_epoch = self._step_lease[_lease_key] = self._step_lease.get(_lease_key, 0) + 1
+        _prev_epoch = my_epoch - 1
+        if _prev_epoch > 0:
+            logger.warning(f"[DC:orch] step={step_id} taken over by executor epoch"
+                           f"={my_epoch} (previous epoch={_prev_epoch} will supersede)")
 
         self._prep_cache.pop(f"{task_id}:{step_id}", None)
 
@@ -1813,7 +2837,9 @@ class Orchestrator:
 
         prep = prep_override
         if prep is None:
-            if is_review_kind:
+            if is_superagent:
+                prep = await self._superagent_prep(task_id)
+            elif is_review_kind:
                 prep = await self._monitor_prep(task_id, _st_row or {"step_id": step_id, "type": _st_type})
             else:
                 prep = await self.get_step_prep(task_id, step_id)
@@ -1843,8 +2869,13 @@ class Orchestrator:
 
         user_msgs = await self._read_interventions(task_id, step_id)
 
-        if is_single and not user_msgs:
-            logger.info(f"[DC:orch] single chat step={step_id} has no new user message — back to pending")
+        _rerun_key = f"{task_id}:{step_id}"
+        _rerun_once = _rerun_key in self._rerun_once_pending
+        if _rerun_once:
+            self._rerun_once_pending.discard(_rerun_key)
+        if (is_single or is_superagent) and not user_msgs and not _rerun_once:
+            logger.info(f"[DC:orch] {'superagent' if is_superagent else 'single chat'} "
+                        f"step={step_id} has no new user message — back to pending")
             self._publish(task_id, "streamEnd", {"stepId": step_id})
             self._clear_step_live(task_id, step_id)
             await self._sm.advance_step(task_id, step_id, "pending")
@@ -1867,19 +2898,33 @@ class Orchestrator:
             logger.info(f"[DC:orch] manual compress request consumed step={step_id}")
         last_tokens = await self._get_last_prompt_tokens(task_id, step_id)
         if has_existing:
-            measured = _count_tokens(messages)
+            measured = await _count_tokens_async(messages)
             if measured is not None and measured > self.COMPRESS_TOKENS:
                 logger.info(f"[DC:orch] resume rebuild measured={measured} > "
                             f"{self.COMPRESS_TOKENS} — pre-compress before send")
                 last_tokens = measured
         compressed = await self._check_and_compress(task_id, step_id, messages, last_tokens)
         if compressed is None:
-            _m0 = _count_tokens(messages)
+            if is_superagent:
+                try:
+                    await self._sm.reset_step_for_continuation(
+                        task_id, step_id, "督导上下文已达上限")
+                    await self._append_message(
+                        task_id, step_id,
+                        {"role": "system",
+                         "content": "⚠️ SuperAgent 督导上下文已达上限，早期对话已被截断总结。"
+                                    "可继续督导（建议依赖流程报告与步骤 summary 而非早期对话记忆）。",
+                         "round_num": -1})
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"[DC:orch] superagent pre-round graceful normalize failed: {e}")
+                return
+            _m0 = await _count_tokens_async(messages)
             await self._graceful_finish_step(
                 task_id, step_id, messages,
                 evidence=f"本地判定压无可压：实测 prompt={last_tokens} 估算={_m0}"
                          f"，已压到 {self.KEEP_RECENT_TOOL_ROUNDS} 轮底线仍 >"
-                         f" {self.COMPRESS_TOKENS}")
+                         f" {self.COMPRESS_TOKENS}",
+                owner_epoch=my_epoch)
             if not skip_monitor:
                 await self._insert_monitor_step(task_id, step_id)
             return
@@ -1895,7 +2940,7 @@ class Orchestrator:
 
         try:
             _nudge_role = ("plan" if _st_type == "plan"
-                           else "monitor" if is_review_kind
+                           else "monitor" if (is_review_kind or is_superagent)
                            else "reverse" if is_reverse
                            else "researcher" if is_researcher
                            else "requirement" if is_requirement
@@ -1906,7 +2951,9 @@ class Orchestrator:
                            else "executor")
             result = await self._call_llm(
                 task_id, step_id, model_tier, messages,
-                (self._get_monitor_tools() if is_review_kind
+                (self._get_superagent_tools() if is_superagent
+                 else self._get_initial_monitor_tools() if step_id == "monitor-init"
+                 else self._get_monitor_tools() if is_review_kind
                  else self._get_reverse_tools() if is_reverse
                  else self._get_researcher_tools() if is_researcher
                  else self._get_requirement_tools() if is_requirement
@@ -1917,21 +2964,27 @@ class Orchestrator:
                  else self._get_plan_review_tools() if _st_type == "plan_review"
                  else self._get_plan_tools() if _st_type == "plan"
                  else self._get_exec_tools()) + mcp_tools,
-                self._cancel_event(task_id),
+                self._cancel_event(task_id, SUPERAGENT_STEP_ID if is_superagent else ""),
                 empty_ok=is_review_kind,
                 text_finish=(is_gate
                              or (is_review_kind and not step_id.startswith("monitor-"))
+                             or is_superagent
                              or is_single),
                 give_up_check=_st_type == "executor",
                 is_gate=is_gate,
                 role=_nudge_role,
-                single_chat=is_single)
+                single_chat=is_single,
+                owner_epoch=my_epoch)
             logger.info(f"[DC:orch] done step={step_id} text={len(result.get('text', ''))}ch "
                         f"toolCalls={len(result.get('toolCalls', []))}")
             self._publish(task_id, "streamEnd", {"stepId": step_id})
             self._clear_step_live(task_id, step_id)
 
-            if self._is_cancelled(task_id):
+            if self._is_cancelled(task_id, step_id):
+                if is_superagent:
+                    if await self._step_is_active(task_id, step_id):
+                        await self._sm.advance_step(task_id, step_id, "pending")
+                    return
                 if is_single:
                     if await self._step_is_active(task_id, step_id):
                         await self._sm.advance_step(task_id, step_id, "pending")
@@ -1982,11 +3035,23 @@ class Orchestrator:
                 return
 
             if is_gate:
-                if await self._gate_confirmed_by_human(task_id, step_id):
+                _confirm_text = await self._gate_confirmed_by_human(task_id, step_id)
+                if _confirm_text is not None:
                     logger.info(f"[DC:orch] gate {step_id} confirmed by human — submitting and continuing")
+                    if not self._is_step_owner(task_id, step_id, my_epoch):
+                        logger.warning(f"[DC:orch] gate submit skipped step={step_id} — "
+                                       f"epoch={my_epoch} superseded")
+                        return
                     await self._submit_step(task_id, step_id)
                     if not skip_monitor:
                         await self._insert_monitor_step(task_id, step_id)
+                    try:
+                        await self.insert_planned_steps(
+                            task_id, "", option_hint=_confirm_text,
+                            after_step_id=step_id)
+                    except Exception as _ce:  # noqa: BLE001
+                        logger.warning(f"[DC:route] insert on human-confirm failed "
+                                       f"task={task_id}: {_ce}")
                     return
                 return
 
@@ -2015,14 +3080,31 @@ class Orchestrator:
                 except Exception as e:
                     logger.warning(f"[DC:orch] save monitor conversation failed for {step_id}: {e}")
                 if step_id == "monitor-init":
+                    try:
+                        await self._apply_initial_flow_routing(task_id, conversation)
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning(f"[DC:orch] apply routing failed "
+                                       f"task={task_id}: {e}")
+                        await self._build_standard_flow(task_id)
                     await self._ensure_tail_steps(task_id)
                 elif step_id == "report":
                     await self._sm.complete_task(task_id)
                 return
 
+            if is_superagent:
+                if await self._step_is_active(task_id, step_id):
+                    await self._sm.advance_step(task_id, step_id, "pending")
+                logger.info(f"[DC:orch] superagent round finished for task={task_id} "
+                            f"— idle (pending)")
+                return
+
             if self._rewind_restarts.get(task_id) == step_id:
                 logger.info(f"[DC:orch] step {step_id} rewound by review "
                             f"(step_done passed=false) — skip submit, loop will restart")
+                return
+            if not self._is_step_owner(task_id, step_id, my_epoch):
+                logger.warning(f"[DC:orch] submit skipped step={step_id} — "
+                               f"epoch={my_epoch} superseded by new executor")
                 return
             await self._submit_step(task_id, step_id)
 
@@ -2035,7 +3117,27 @@ class Orchestrator:
             if not skip_monitor:
                 await self._insert_monitor_step(task_id, step_id)
 
+        except _StepSuperseded:
+            self._clear_step_live(task_id, step_id)
+            self._publish(task_id, "streamEnd", {"stepId": step_id})
+            logger.info(f"[DC:orch] step={step_id} executor epoch={my_epoch} superseded — "
+                        f"exited without submit (task {task_id} continues under new executor)")
+            return
+
         except _StepGracefulFinish:
+            if is_superagent:
+                try:
+                    await self._sm.reset_step_for_continuation(
+                        task_id, step_id, "督导上下文已达上限")
+                    await self._append_message(
+                        task_id, step_id,
+                        {"role": "system",
+                         "content": "⚠️ SuperAgent 督导上下文已达上限，早期对话已被截断总结。"
+                                    "可继续督导（建议依赖流程报告与步骤 summary 而非早期对话记忆）。",
+                         "round_num": -1})
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"[DC:orch] superagent graceful finish normalize failed: {e}")
+                return
             if is_single:
                 try:
                     await self._sm.reset_step_for_continuation(
@@ -2061,8 +3163,8 @@ class Orchestrator:
             return
 
         except (LlmError, LlmAborted) as e:
-            if self._is_cancelled(task_id):
-                if is_single:
+            if self._is_cancelled(task_id, step_id):
+                if is_superagent or is_single:
                     if await self._step_is_active(task_id, step_id):
                         await self._sm.advance_step(task_id, step_id, "pending")
                     return
@@ -2077,6 +3179,17 @@ class Orchestrator:
             err_msg = getattr(e, "message", None) or str(e)
             await self._append_message(task_id, step_id,
                                        {"role": "system", "content": f"❌ LLM Error: {err_msg}", "round_num": -1})
+            if not is_single and not is_superagent:
+                try:
+                    _t_fail = await self._storage.get_task(task_id)
+                    if _t_fail and _t_fail.get("mode") == SUPERAGENT_MODE:
+                        await self._notify_superagent_event(
+                            task_id,
+                            f"【步骤失败】{step_id} 因 LLM 错误中断（已置 stopped 等人工恢复）："
+                            f"{str(err_msg)[:300]}。请知悉；如需调整后续流程用 "
+                            f"dcflow_adjust_flow，或等用户恢复该步骤。")
+                except Exception:  # noqa: BLE001
+                    logger.warning(f"[DC:superagent] failure notify failed task={task_id}")
             info = self._classify_error(e)
             retry_count = getattr(e, "retry_count", 0)
             self._publish(task_id, "llmError", {
@@ -2098,7 +3211,8 @@ class Orchestrator:
                         tools: list[dict], cancel_event: asyncio.Event,
                         empty_ok: bool = False, text_finish: bool = True,
                         give_up_check: bool = False, is_gate: bool = False,
-                        role: str = "", single_chat: bool = False) -> dict:
+                        role: str = "", single_chat: bool = False,
+                        owner_epoch: Optional[int] = None) -> dict:
         full_content = ""
         saved_text_len = 0
         recorded_tool_calls: list[dict] = []
@@ -2134,18 +3248,36 @@ class Orchestrator:
         no_change_cnt = 0
         review_kind = self._step_is_review_kind(step_id, "")
 
+        def _assert_owner(where: str) -> None:
+            if not self._is_step_owner(task_id, step_id, owner_epoch):
+                logger.warning(
+                    f"[DC:orch] step={step_id} superseded at {where} "
+                    f"(my epoch={owner_epoch}, current="
+                    f"{self._step_lease.get(f'{task_id}:{step_id}')}) — exiting without "
+                    f"submit")
+                raise _StepSuperseded(step_id)
+
+        _idle_text_rounds = 0
         while True:
+            _assert_owner("round start")
             round_uid = uuid4().hex
             _t_check = await self._storage.get_task(task_id)
-            if step_id != "report" and (not _t_check
-                                        or _t_check.get("status") in ("completed", "abandoned")):
+            _t_status_check = (_t_check or {}).get("status")
+            _single_completed_chat = bool(
+                _t_check and _t_check.get("mode") == "single"
+                and _t_status_check == "completed")
+            if (step_id != "report" and not _single_completed_chat
+                    and (not _t_check
+                         or _t_status_check in ("completed", "abandoned"))):
                 logger.info(f"[DC:orch] task {task_id} ended (status="
                             f"{_t_check.get('status') if _t_check else 'gone'}) during "
                             f"step {step_id} — graceful finish")
                 await self._graceful_finish_step(task_id, step_id, msgs,
-                                                 reason="task_ended")
+                                                 reason="task_ended",
+                                                 owner_epoch=owner_epoch)
                 raise _StepGracefulFinish(step_id)
-            if pending_report_nudge and not single_chat:
+            if (pending_report_nudge and not single_chat
+                    and step_id != SUPERAGENT_STEP_ID):
                 pending_report_nudge = False
                 report_nudge = (
                     f"先停一下，整理一轮再继续：重新读取一次流程报告（{_FLOW_REPORT_FILENAME}，"
@@ -2164,15 +3296,22 @@ class Orchestrator:
             last_tokens = await self._get_last_prompt_tokens(task_id, step_id)
             compressed = await self._check_and_compress(task_id, step_id, msgs, last_tokens)
             if compressed is None:
-                _m1 = _count_tokens(msgs)
+                _m1 = await _count_tokens_async(msgs)
                 await self._graceful_finish_step(
                     task_id, step_id, msgs,
                     evidence=f"本地判定压无可压（轮首）：实测 prompt={last_tokens} "
                              f"估算={_m1}，已压到 {self.KEEP_RECENT_TOOL_ROUNDS} 轮底线仍 >"
-                             f" {self.COMPRESS_TOKENS}")
+                             f" {self.COMPRESS_TOKENS}",
+                    owner_epoch=owner_epoch)
                 raise _StepGracefulFinish(step_id)
             msgs = compressed
-            await self._inject_interventions(task_id, step_id, msgs, no_prefix=single_chat)
+            await self._inject_interventions(
+                task_id, step_id, msgs,
+                no_prefix=single_chat or step_id == SUPERAGENT_STEP_ID)
+            if self._consume_force_inject(task_id):
+                cancel_event.clear()
+                logger.info(f"[DC:orch] force_inject consumed before LLM call, "
+                            f"step={step_id}")
 
             self._round_in_flight[f"{task_id}:{step_id}"] = True
             client = self._make_llm_client(tier)
@@ -2180,6 +3319,7 @@ class Orchestrator:
 
             round_text = ""
             round_reasoning = ""
+            round_reasoning_sig = ""
             repetition = _RepetitionDetector()
             round_usage = {"prompt": 0, "cached": 0, "completion": 0}
             round_tool_slots: list[dict] = []
@@ -2215,6 +3355,8 @@ class Orchestrator:
                         self._update_step_live(task_id, step_id, seq=seq_think,
                                                thinking=ev["text"], streaming=True,
                                                roundUid=round_uid)
+                    elif ev["type"] == "reasoning_signature":
+                        round_reasoning_sig += ev.get("text") or ""
                     elif ev["type"] == "tool_call_delta":
                         _t_now = time.monotonic()
                         last_chunk_t = _t_now
@@ -2230,6 +3372,7 @@ class Orchestrator:
                                 seq_ts = self._publish(task_id, "toolCallStart", {
                                     "stepId": step_id, "callId": slot["id"],
                                     "entityId": slot["id"],
+                                    "roundUid": round_uid,
                                     "toolName": slot["name"], "input": ""})
                                 self._upsert_step_live_tool(
                                     task_id, step_id, slot["id"],
@@ -2237,14 +3380,14 @@ class Orchestrator:
                                 for d in slot["buf"]:
                                     seq_tp = self._publish(task_id, "toolCallParam", {
                                         "stepId": step_id, "callId": slot["id"],
-                                        "entityId": slot["id"], "delta": d})
+                                        "entityId": slot["id"], "roundUid": round_uid, "delta": d})
                                     self._append_step_live_tool_param(
                                         task_id, step_id, slot["id"], d, seq=seq_tp)
                                 slot["buf"] = []
                             if ev["delta"]:
                                 seq_tp = self._publish(task_id, "toolCallParam", {
                                     "stepId": step_id, "callId": slot["id"],
-                                    "entityId": slot["id"], "delta": ev["delta"]})
+                                    "entityId": slot["id"], "roundUid": round_uid, "delta": ev["delta"]})
                                 self._append_step_live_tool_param(
                                     task_id, step_id, slot["id"], ev["delta"], seq=seq_tp)
                         elif ev["delta"]:
@@ -2254,18 +3397,39 @@ class Orchestrator:
                         round_usage["prompt"] += ev["prompt"]
                         round_usage["cached"] += ev["cached"]
                         round_usage["completion"] += ev["completion"]
-                        await self._add_step_tokens(task_id, step_id, ev["prompt"],
-                                                    ev["cached"], ev["completion"])
+                        await self._add_step_tokens(
+                            task_id, step_id, ev["prompt"],
+                            ev["cached"], ev["completion"],
+                            step_type=role or "executor",
+                            model=getattr(client, "_model", None),
+                            tier=tier, source="api_usage")
                     else:
                         last_chunk_t = time.monotonic()
                         round_tool_slots.append(ev)
                 retry_count = 0
             except LlmAborted:
-                if self._cancel_kind.get(task_id) == "force_inject":
-                    logger.info(f"[DC:ai] force_inject abort at round {_round}, step={step_id}, continuing")
+                try:
+                    _ab_prompt = (await _count_tokens_async(msgs)) or 0
+                    _ab_out_text = round_reasoning + round_text
+                    _ab_completion = (
+                        (await _count_tokens_async(
+                            [{"role": "assistant", "content": _ab_out_text}])) or 0
+                        if _ab_out_text else 0)
+                    if _ab_prompt > 0:
+                        await self._add_step_tokens(
+                            task_id, step_id, _ab_prompt, 0, _ab_completion,
+                            record_last=False, context_tokens=_ab_prompt,
+                            step_type=role or "executor",
+                            model=getattr(client, "_model", None),
+                            tier=tier, source="estimate")
+                        logger.info(f"[DC:orch] aborted-round tokens accounted step={step_id} "
+                                    f"prompt={_ab_prompt} completion={_ab_completion}")
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"[DC:orch] aborted token accounting failed step={step_id}: {e}")
+                if self._consume_force_inject(task_id):
+                    logger.info(f"[DC:ai] force_inject abort at round {_round}, "
+                                f"step={step_id}, continuing")
                     cancel_event.clear()
-                    self._cancelled[task_id] = False
-                    self._cancel_kind[task_id] = None
                     continue
                 if single_chat and pending_chunks:
                     try:
@@ -2283,10 +3447,21 @@ class Orchestrator:
                         await self._update_step_stats(task_id, step_id, run_ms=_err_run)
                     except Exception as _se:  # noqa: BLE001
                         logger.warning(f"[DC:orch] step stats save failed step={step_id}: {_se}")
+                _err_msg_s = str(getattr(e, "message", None) or e)
+                if (step_id == SUPERAGENT_STEP_ID
+                        and getattr(e, "status", None) == 400
+                        and "截断" in _err_msg_s):
+                    logger.warning(f"[DC:superagent] output truncated round={_round} "
+                                   f"step={step_id} — keep partial text, end round")
+                    break
                 info = self._classify_error(e)
-                _measured = _count_tokens(msgs)
-                _last_tp = await self._get_last_prompt_tokens(task_id, step_id)
-                _size = max(_measured or 0, _last_tp or 0)
+                if info["code"] in ("rate_limit", "forbidden", "server_error",
+                                    "network"):
+                    _size = 0
+                else:
+                    _measured = await _count_tokens_async(msgs)
+                    _last_tp = await self._get_last_prompt_tokens(task_id, step_id)
+                    _size = max(_measured or 0, _last_tp or 0)
                 if _size >= self.CONTEXT_FINISH_MIN_TOKENS and info["code"] not in (
                         "rate_limit", "forbidden", "server_error", "network"):
                     collected: list[str] = []
@@ -2321,7 +3496,8 @@ class Orchestrator:
                         evidence=f"实测规模={_size}（估算={_measured} / 最近 usage "
                                  f"prompt={_last_tp}）≥ 判据 "
                                  f"{self.CONTEXT_FINISH_MIN_TOKENS}；HTTP status="
-                                 f"{getattr(e, 'status', '?')}；服务端原文={_err_text[:200]}")
+                                 f"{getattr(e, 'status', '?')}；服务端原文={_err_text[:200]}",
+                        owner_epoch=owner_epoch)
                     raise _StepGracefulFinish(step_id)
                 if (tier == "light"
                         and getattr(client, "_route_group", 0) in (1, 2)
@@ -2331,7 +3507,7 @@ class Orchestrator:
                                 f"error={info['code']} — next request forced to the other model")
                 e.route_model = getattr(client, "_model", None)
                 if info["retryable"] and retry_count < self.MAX_RETRY:
-                    if self._is_cancelled(task_id):
+                    if self._is_cancelled(task_id, step_id):
                         logger.info(f"[DC:ai] cancelled during retry for step={step_id} "
                                     f"— aborting instead of retrying")
                         raise e
@@ -2341,14 +3517,15 @@ class Orchestrator:
                         saved_text_len = min(saved_text_len, len(full_content))
                     self._abort_round_live(task_id, step_id, round_uid)
                     retry_count += 1
-                    delay = min(1000 * (2 ** (retry_count - 1)), 30000)
+                    delay = min(1000 * (2 ** (retry_count - 1)),
+                                self.RETRY_BACKOFF_CAP_MS)
                     self._publish(task_id, "retryProgress", {
                         "stepId": step_id, "retryCount": retry_count,
                         "total": self.MAX_RETRY})
                     logger.info(f"[DC:ai] rate limited, retry {retry_count}/{self.MAX_RETRY} "
                                 f"in {delay}ms")
                     for _ in range(int(delay / 1000)):
-                        if self._is_cancelled(task_id):
+                        if self._is_cancelled(task_id, step_id):
                             logger.info(f"[DC:ai] cancelled during retry wait for "
                                         f"step={step_id} — aborting")
                             raise e
@@ -2357,19 +3534,29 @@ class Orchestrator:
                 e.retry_count = retry_count  # type: ignore[attr-defined]
                 raise
 
-            if not round_usage["prompt"] and not round_usage["completion"]:
-                est_prompt = _count_tokens(msgs)
+            if round_usage["prompt"] <= 0:
+                est_prompt = await _count_tokens_async(msgs)
                 if est_prompt is not None:
-                    comp_text = round_reasoning + round_text
-                    if round_tool_slots:
-                        comp_text += "\n" + json.dumps(
-                            [tc.get("arguments", "") for tc in round_tool_slots],
-                            ensure_ascii=False)
-                    est_comp = _count_tokens([{"role": "assistant", "content": comp_text}]) or 0
-                    await self._add_step_tokens(task_id, step_id, est_prompt, 0, est_comp,
-                                                record_last=False, context_tokens=est_prompt)
-                    logger.info(f"[DC:orch] estimated tokens for step={step_id}: "
-                                f"prompt={est_prompt} completion={est_comp} (no API usage)")
+                    if round_usage["completion"] > 0:
+                        est_comp = round_usage["completion"]
+                        _tk_source = "api_usage"
+                    else:
+                        comp_text = round_reasoning + round_text
+                        if round_tool_slots:
+                            comp_text += "\n" + json.dumps(
+                                [tc.get("arguments", "") for tc in round_tool_slots],
+                                ensure_ascii=False)
+                        est_comp = (await _count_tokens_async(
+                            [{"role": "assistant", "content": comp_text}])) or 0
+                        _tk_source = "estimate"
+                    await self._add_step_tokens(
+                        task_id, step_id, est_prompt, round_usage["cached"], est_comp,
+                        record_last=False, context_tokens=est_prompt,
+                        step_type=role or "executor", model=getattr(client, "_model", None),
+                        tier=tier, source=_tk_source)
+                    logger.info(f"[DC:orch] estimated input tokens for step={step_id}: "
+                                f"prompt={est_prompt} (api_completion="
+                                f"{round_usage['completion']}) source={_tk_source}")
 
             if not round_tool_slots and round_text:
                 parsed = _parse_text_tool_calls(round_text, task_id)
@@ -2412,7 +3599,10 @@ class Orchestrator:
                 if _round > 0 and _round % self.REPORT_NUDGE_EVERY == 0 and not review_kind:
                     pending_report_nudge = True
 
-                if self._is_cancelled(task_id):
+                if self._consume_force_inject(task_id):
+                    logger.info(f"[DC:orch] force_inject consumed at tool-round "
+                                f"boundary, step={step_id}")
+                elif self._is_cancelled(task_id, step_id):
                     logger.info(f"[DC:orch] cancelled during tool execution, step={step_id}")
                     return {"text": full_content, "toolCalls": recorded_tool_calls, "rounds": rounds}
 
@@ -2468,6 +3658,26 @@ class Orchestrator:
                             "读文档展示；若人类已在对话中拍板，则输出「✅ 已确认人类决策："
                             "<决策内容>」后再调用 dcflow_step_done。")
                     if not give_up_check:
+                        if role == "plan":
+                            _rf = args_obj.get("route_files")
+                            if not isinstance(_rf, list) or not _rf \
+                                    or not all(isinstance(x, str) and x.strip()
+                                               for x in _rf):
+                                if done_struct_prompts < 2:
+                                    done_struct_prompts += 1
+                                    logger.info(
+                                        f"[DC:orch] plan route_files prompt for "
+                                        f"step={step_id} at round {_round}")
+                                    return (
+                                        "【系统提示】你的 dcflow_step_done 缺少必填参数"
+                                        " route_files（路线文件名清单）。规划完成必须交付"
+                                        "执行路线：先用 dcflow_write_file 把每方案的路线"
+                                        "写入本步骤产物目录（命名如 方案A-路线.json / "
+                                        "方案B-路线.json，每方案一份，第一个为推荐方案），"
+                                        "再调用 dcflow_step_done 携带 "
+                                        'route_files（如 ["方案A-路线.json",'
+                                        ' "方案B-路线.json"]）。系统读取文件校验步骤结构'
+                                        "与 M-n 覆盖，校验失败会退回让你只重写路线文件。")
                         return None
                     _now_mono = time.monotonic()
                     _done_in_window = (last_done_at is not None
@@ -2520,6 +3730,8 @@ class Orchestrator:
                     logger.info(f"[DC:orch] graceful drain during tool execution, step={step_id}")
                     raise _StepGracefulDrain(step_id)
 
+                _assert_owner("before tool execution")
+
                 empty_streak = 0
 
                 logger.info(f"[DC:tool] executing {len(round_tool_slots)} tool(s): "
@@ -2528,7 +3740,8 @@ class Orchestrator:
                     "stepId": step_id,
                     "callIds": [tc["id"] for tc in round_tool_slots],
                     "entityIds": [tc["id"] for tc in round_tool_slots],
-                    "toolNames": [tc["name"] for tc in round_tool_slots]})
+                    "toolNames": [tc["name"] for tc in round_tool_slots],
+                    "roundUid": round_uid})
                 if round_tool_slots:
                     self._update_step_live(task_id, step_id, seq=seq_te, streaming=False)
                     for tc in round_tool_slots:
@@ -2540,7 +3753,8 @@ class Orchestrator:
                     saved_text_len = 0
 
                 assist_msg: dict = {"role": "assistant", "content": round_text,
-                                    "reasoning_content": round_reasoning}
+                                    "reasoning_content": round_reasoning,
+                                    "reasoning_signature": round_reasoning_sig}
                 assist_msg["tool_calls"] = [
                     {"id": tc["id"], "type": "function",
                      "function": {"name": tc["name"], "arguments": tc["arguments"]}}
@@ -2561,6 +3775,7 @@ class Orchestrator:
                         input_obj = {}
                     seq_ts = self._publish(task_id, "toolCallStart", {
                         "stepId": step_id, "callId": tc["id"], "entityId": tc["id"],
+                        "roundUid": round_uid,
                         "toolName": tc["name"],
                         "input": _disp_args})
                     self._upsert_step_live_tool(
@@ -2587,12 +3802,41 @@ class Orchestrator:
                         _ask_evt = asyncio.Event()
                         self._ask_user_answers[task_id] = _ask_evt
                         self._clear_step_live(task_id, step_id)
+                        _ask_answered = False
+                        _ask_sa_path = False
+                        if step_id == SUPERAGENT_STEP_ID:
+                            _ask_task = await self._storage.get_task(task_id)
+                            _ask_sa_path = bool(
+                                _ask_task and _ask_task.get("mode") == SUPERAGENT_MODE)
                         try:
-                            await _ask_evt.wait()
+                            if _ask_sa_path:
+                                _ntf_evt = self._superagent_step_notify.setdefault(
+                                    task_id, asyncio.Event())
+                                _ntf_evt.clear()
+                                _w_ans = asyncio.ensure_future(_ask_evt.wait())
+                                _w_ntf = asyncio.ensure_future(_ntf_evt.wait())
+                                try:
+                                    await asyncio.wait(
+                                        {_w_ans, _w_ntf},
+                                        return_when=asyncio.FIRST_COMPLETED)
+                                finally:
+                                    for _w in (_w_ans, _w_ntf):
+                                        if not _w.done():
+                                            _w.cancel()
+                                _ask_answered = _ask_evt.is_set()
+                            else:
+                                await _ask_evt.wait()
+                                _ask_answered = True
                         finally:
                             self._ask_user_answers.pop(task_id, None)
-                        output_text = f"用户回答：{self._ask_user_results.pop(task_id, '')}"
-                        await self._storage.save_artifact(task_id, step_id, "question", "", "json")
+                        if _ask_answered:
+                            output_text = f"用户回答：{self._ask_user_results.pop(task_id, '')}"
+                            await self._storage.save_artifact(task_id, step_id, "question", "", "json")
+                        else:
+                            output_text = (
+                                "（用户当前暂时不在线，没能立即回答。问题已留在对话卡片里，"
+                                "回答会稍后以消息形式送达；请先处理其他步骤通知/消息，"
+                                "处理完继续督导，不要重复提问。）")
                     elif tc.get("_bad_args"):
                         output_text = _missing_args_feedback(
                             tc["name"], tools, tc.get("_raw_args"))
@@ -2648,6 +3892,7 @@ class Orchestrator:
                     logger.info(f"[DC:tool] {tc['name']} OK: {output_text[:80]!r}")
                     seq_res = self._publish(task_id, "toolCallResult", {
                         "stepId": step_id, "callId": tc["id"], "entityId": tc["id"],
+                        "roundUid": round_uid,
                         "toolName": tc["name"],
                         "output": output_text[:5000]})
                     self._update_step_live(task_id, step_id, seq=seq_res, streaming=True)
@@ -2659,11 +3904,13 @@ class Orchestrator:
                     msgs.append({"role": "tool", "content": output_text, "tool_call_id": tc["id"]})
 
                 rounds.append({"text": "", "toolCalls": round_tcs, "roundUid": round_uid,
-                               "reasoning": round_reasoning})
+                               "reasoning": round_reasoning,
+                               "reasoning_signature": round_reasoning_sig})
 
                 if self._rewind_restarts.get(task_id) == step_id:
                     pending_chunks.clear()
                 else:
+                    _assert_owner("tool round persist")
                     await self._append_round_messages(task_id, step_id, rounds)
                     await self._save_chunks(task_id, step_id, pending_chunks)
                     pending_chunks.clear()
@@ -2701,13 +3948,14 @@ class Orchestrator:
 
                 compressed = await self._check_and_compress(task_id, step_id, msgs, round_usage["prompt"])
                 if compressed is None:
-                    _m2 = _count_tokens(msgs)
+                    _m2 = await _count_tokens_async(msgs)
                     await self._graceful_finish_step(
                         task_id, step_id, msgs,
                         evidence=f"本地判定压无可压（轮末）：本轮 usage prompt="
                                  f"{round_usage['prompt']} 估算={_m2}，已压到 "
                                  f"{self.KEEP_RECENT_TOOL_ROUNDS} 轮底线仍 >"
-                                 f" {self.COMPRESS_TOKENS}")
+                                 f" {self.COMPRESS_TOKENS}",
+                        owner_epoch=owner_epoch)
                     raise _StepGracefulFinish(step_id)
                 if compressed is not msgs:
                     msgs[:] = compressed
@@ -2715,8 +3963,10 @@ class Orchestrator:
                 continue
 
             if round_text.strip() or round_reasoning.strip():
+                _assert_owner("text round persist")
                 rounds.append({"text": round_text, "toolCalls": [], "roundUid": round_uid,
-                               "reasoning": round_reasoning})
+                               "reasoning": round_reasoning,
+                               "reasoning_signature": round_reasoning_sig})
                 if self._rewind_restarts.get(task_id) != step_id:
                     await self._append_round_messages(task_id, step_id, rounds)
                     await self._save_chunks(task_id, step_id, pending_chunks)
@@ -2731,27 +3981,50 @@ class Orchestrator:
                 empty_streak += 1
                 if empty_ok:
                     break
-                _spoke = first_chunk_t is not None
-                _comp = round_usage["completion"]
-                if empty_streak <= self.EMPTY_NUDGE_MAX:
-                    _nudge = (_EMPTY_NUDGE
-                              if not (_spoke or _comp or round_reasoning.strip())
-                              else _SILENT_NUDGE.format(
-                                  completion=_comp,
-                                  reasoning_chars=len(round_reasoning)))
-                    msgs.append({"role": "user", "content": _nudge})
-                    await self._announce_user_message(task_id, step_id, _nudge,
-                                                      round_num=len(rounds))
+                if empty_streak <= self.EMPTY_RETRY_MAX:
+                    delay = min(1000 * (2 ** (empty_streak - 1)),
+                                self.RETRY_BACKOFF_CAP_MS)
+                    self._publish(task_id, "retryProgress", {
+                        "stepId": step_id, "retryCount": empty_streak,
+                        "total": self.EMPTY_RETRY_MAX})
                     logger.warning(f"[DC:orch] empty response for step={step_id} — "
-                                   f"auto retry {empty_streak}/{self.EMPTY_NUDGE_MAX} "
-                                   f"spoke={_spoke} completion={_comp} "
+                                   f"auto retry {empty_streak}/{self.EMPTY_RETRY_MAX} "
+                                   f"spoke={first_chunk_t is not None} "
+                                   f"completion={round_usage['completion']} "
                                    f"reasoning_chars={len(round_reasoning)} "
-                                   f"text_chars={len(round_text)}")
+                                   f"text_chars={len(round_text)} in {delay}ms")
+                    _stop = False
+                    for _ in range(int(delay / 1000)):
+                        if self._consume_force_inject(task_id):
+                            logger.info(f"[DC:orch] force_inject consumed during "
+                                        f"empty-retry wait, step={step_id}")
+                        elif self._is_cancelled(task_id, step_id):
+                            logger.info(f"[DC:orch] cancelled during empty retry "
+                                        f"wait for step={step_id} — stopping")
+                            _stop = True
+                            break
+                        await asyncio.sleep(1.0)
+                    if _stop:
+                        break
                     continue
                 break
             empty_streak = 0
             if text_finish:
                 break
+            _idle_text_rounds += 1
+            if (_idle_text_rounds >= 2 and not single_chat
+                    and step_id != SUPERAGENT_STEP_ID and not is_gate):
+                _idle_text_rounds = 0
+                _idle_nudge = ("（系统提醒）你已连续多轮只输出文字、未调用任何工具。"
+                               "若步骤工作确已完成，必须调用 dcflow_step_done 工具提交收尾"
+                               "（仅输出文字不会结束步骤）；若尚未完成，请继续执行具体动作。")
+                msgs.append({"role": "user", "content": _idle_nudge})
+                await self._announce_user_message(task_id, step_id, _idle_nudge)
+                logger.info(f"[DC:orch] idle nudge injected for step={step_id}")
+            if self._rewind_restarts.get(task_id) != step_id:
+                msgs.append({"role": "assistant", "content": round_text,
+                             "reasoning_content": round_reasoning,
+                             "reasoning_signature": round_reasoning_sig})
             continue
 
         if self._rewind_restarts.get(task_id) == step_id:
@@ -2760,11 +4033,13 @@ class Orchestrator:
             tail = full_content[saved_text_len:]
             if tail.strip():
                 rounds.append({"text": tail, "toolCalls": [], "roundUid": round_uid,
-                               "reasoning": round_reasoning})
+                               "reasoning": round_reasoning,
+                               "reasoning_signature": round_reasoning_sig})
                 await self._append_message(task_id, step_id,
                                            {"role": "assistant", "content": tail,
                                             "round_num": len(rounds) - 1,
-                                            "reasoning": round_reasoning},
+                                            "reasoning": round_reasoning,
+                                            "reasoning_signature": round_reasoning_sig},
                                            entity_id=round_uid)
             await self._save_chunks(task_id, step_id, pending_chunks)
             pending_chunks.clear()
@@ -2781,17 +4056,18 @@ class Orchestrator:
 
     async def _save_intervention_message(self, task_id: str, step_id: str, message: str) -> None:
         try:
-            raw = await self._storage.get_artifact(task_id, step_id, "intervention")
-            iv_list: list = []
-            if raw and raw.get("content"):
-                try:
-                    data = json.loads(raw["content"])
-                    iv_list = data if isinstance(data, list) else [data]
-                except (ValueError, TypeError):
-                    iv_list = []
-            iv_list.append({"type": "force_inject", "message": message})
-            await self._storage.save_artifact(task_id, step_id, "intervention",
-                                              json.dumps(iv_list, ensure_ascii=False), "json")
+            async with self._storage.intervention_lock(task_id, step_id):
+                raw = await self._storage.get_artifact(task_id, step_id, "intervention")
+                iv_list: list = []
+                if raw and raw.get("content"):
+                    try:
+                        data = json.loads(raw["content"])
+                        iv_list = data if isinstance(data, list) else [data]
+                    except (ValueError, TypeError):
+                        iv_list = []
+                iv_list.append({"type": "force_inject", "message": message})
+                await self._storage.save_artifact(task_id, step_id, "intervention",
+                                                  json.dumps(iv_list, ensure_ascii=False), "json")
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[DC:orch] save intervention failed step={step_id}: {e}")
 
@@ -2817,51 +4093,53 @@ class Orchestrator:
                     return True
         return False
 
-    async def _gate_confirmed_by_human(self, task_id: str, step_id: str) -> bool:
+    async def _gate_confirmed_by_human(self, task_id: str,
+                                       step_id: str) -> Optional[str]:
         try:
             msgs = await self._storage.get_step_messages(task_id, step_id, limit=20)
         except Exception:
-            return False
+            return None
         for m in msgs:
             if m.get("role") == "assistant" and "已确认人类决策" in str(m.get("content") or ""):
-                return True
-        return False
+                return str(m.get("content") or "")
+        return None
 
     async def _inject_interventions(self, task_id: str, step_id: str, msgs: list[dict],
                                     no_prefix: bool = False) -> None:
         try:
-            raw = await self._storage.get_artifact(task_id, step_id, "intervention")
-            if not raw or not raw.get("content"):
-                return
-            try:
-                interventions = json.loads(raw["content"])
-            except (ValueError, TypeError):
-                return
-            iv_list = interventions if isinstance(interventions, list) else [interventions]
-            if not iv_list:
-                return
-
-            remaining: list[dict] = []
-            delivered: list[dict] = []
-            for iv in iv_list:
-                itype = iv.get("type", "") if isinstance(iv, dict) else ""
-                msg = iv.get("message", "") if isinstance(iv, dict) else ""
-                if itype in ("pre_tool_injection", "force_inject") and msg:
-                    msgs.append({"role": "user",
-                                 "content": msg if no_prefix else "[用户介入]: " + msg})
-                    if not iv.get("persisted"):
-                        await self._announce_user_message(task_id, step_id, msg)
-                    item = self._take_queued_user_confirm(
-                        task_id, step_id, iv.get("client_msg_id") if isinstance(iv, dict) else None,
-                        msg)
-                    if item:
-                        delivered.append(item)
-                    logger.info(f"[DC:orch] injected intervention [{itype}]: {msg[:50]}")
-                else:
-                    remaining.append(iv)
-
-            await self._storage.save_artifact(task_id, step_id, "intervention",
-                                              json.dumps(remaining, ensure_ascii=False), "json")
+            async with self._storage.intervention_lock(task_id, step_id):
+                raw = await self._storage.get_artifact(task_id, step_id, "intervention")
+                if not raw or not raw.get("content"):
+                    return
+                try:
+                    interventions = json.loads(raw["content"])
+                except (ValueError, TypeError):
+                    return
+                iv_list = interventions if isinstance(interventions, list) else [interventions]
+                if not iv_list:
+                    return
+        
+                remaining: list[dict] = []
+                delivered: list[dict] = []
+                for iv in iv_list:
+                    itype = iv.get("type", "") if isinstance(iv, dict) else ""
+                    msg = iv.get("message", "") if isinstance(iv, dict) else ""
+                    if itype in ("pre_tool_injection", "force_inject") and msg:
+                        msgs.append({"role": "user",
+                                     "content": msg if no_prefix else "[用户介入]: " + msg})
+                        if not iv.get("persisted"):
+                            await self._announce_user_message(task_id, step_id, msg)
+                        item = self._take_queued_user_confirm(
+                            task_id, step_id, iv.get("client_msg_id") if isinstance(iv, dict) else None,
+                            msg)
+                        if item:
+                            delivered.append(item)
+                        logger.info(f"[DC:orch] injected intervention [{itype}]: {msg[:50]}")
+                    else:
+                        remaining.append(iv)
+        
+                await self._storage.save_artifact(task_id, step_id, "intervention",
+                                                  json.dumps(remaining, ensure_ascii=False), "json")
             if delivered:
                 self._publish(task_id, "messagesConfirmed",
                               {"stepId": step_id, "items": delivered})
@@ -2872,22 +4150,23 @@ class Orchestrator:
         user_msgs: list[dict] = []
         delivered: list[dict] = []
         try:
-            raw = await self._storage.get_artifact(task_id, step_id, "intervention")
-            if raw and raw.get("content"):
-                data = json.loads(raw["content"])
-                iv_list = data if isinstance(data, list) else [data]
-                for iv in iv_list:
-                    msg = iv.get("message") if isinstance(iv, dict) else None
-                    if msg:
-                        user_msgs.append({"role": "user", "content": msg})
-                        if not iv.get("persisted"):
-                            await self._announce_user_message(task_id, step_id, msg)
-                        item = self._take_queued_user_confirm(
-                            task_id, step_id, iv.get("client_msg_id"), msg)
-                        if item:
-                            delivered.append(item)
-                if user_msgs:
-                    await self._storage.save_artifact(task_id, step_id, "intervention", "[]", "json")
+            async with self._storage.intervention_lock(task_id, step_id):
+                raw = await self._storage.get_artifact(task_id, step_id, "intervention")
+                if raw and raw.get("content"):
+                    data = json.loads(raw["content"])
+                    iv_list = data if isinstance(data, list) else [data]
+                    for iv in iv_list:
+                        msg = iv.get("message") if isinstance(iv, dict) else None
+                        if msg:
+                            user_msgs.append({"role": "user", "content": msg})
+                            if not iv.get("persisted"):
+                                await self._announce_user_message(task_id, step_id, msg)
+                            item = self._take_queued_user_confirm(
+                                task_id, step_id, iv.get("client_msg_id"), msg)
+                            if item:
+                                delivered.append(item)
+                    if user_msgs:
+                        await self._storage.save_artifact(task_id, step_id, "intervention", "[]", "json")
         except Exception:
             pass
         if delivered:
@@ -2959,6 +4238,7 @@ class Orchestrator:
                         calls = []
                 entry: dict = {"role": "assistant", "content": content}
                 entry["reasoning_content"] = str(m.get("reasoning") or "")
+                entry["reasoning_signature"] = str(m.get("reasoning_signature") or "")
                 calls = [c for c in calls
                          if not _is_empty_arguments(
                              (c.get("function") or {}).get("arguments", ""))]
@@ -3223,7 +4503,7 @@ class Orchestrator:
             return msgs
         collected: list[str] = []
         if last_tokens is None:
-            total_now = _count_tokens(msgs)
+            total_now = await _count_tokens_async(msgs)
             if total_now is None:
                 logger.info(f"[DC:orch] compress check step={step_id} last_tokens=None "
                             f"-> skip (tokenizer unavailable, 400 fallback)")
@@ -3361,24 +4641,52 @@ class Orchestrator:
     async def _graceful_finish_step(self, task_id: str, step_id: str,
                                     msgs: list[dict],
                                     reason: str = "context_limit",
-                                    evidence: str = "") -> None:
+                                    evidence: str = "",
+                                    owner_epoch: Optional[int] = None) -> None:
         finish_label = ("[任务已完成，步骤收尾]" if reason == "task_ended"
                         else "[上下文超限，步骤已收尾]")
         if evidence:
             finish_label = f"{finish_label}（依据：{evidence}）"
         summary = ""
         degraded = False
+        if not self._is_step_owner(task_id, step_id, owner_epoch):
+            logger.warning(f"[DC:orch] graceful finish skipped for step={step_id} — "
+                           f"epoch={owner_epoch} superseded by new executor")
+            return
         try:
             client = self._make_llm_client("power")
             user_content = self._build_progress_input(msgs)
             parts: list[str] = []
+            reasoning_parts: list[str] = []
+            _sum_usage = {"prompt": 0, "cached": 0, "completion": 0}
             async for ev in client.stream_chat(
                     [{"role": "system", "content": _PROGRESS_SUMMARY_SYSTEM},
                      {"role": "user", "content": user_content}],
                     [], signal=self._cancel_event(task_id)):
                 if ev["type"] == "text":
                     parts.append(ev["text"])
+                elif ev["type"] == "reasoning":
+                    reasoning_parts.append(ev["text"])
+                elif ev["type"] == "usage":
+                    _sum_usage["prompt"] += ev.get("prompt") or 0
+                    _sum_usage["cached"] += ev.get("cached") or 0
+                    _sum_usage["completion"] += ev.get("completion") or 0
             summary = "".join(parts).strip()
+            if not summary and reasoning_parts:
+                summary = "".join(reasoning_parts).strip()
+            if _sum_usage["prompt"] <= 0:
+                _sum_usage["prompt"] = _count_tokens(
+                    [{"role": "user", "content": user_content}]) or 0
+                _sum_usage["_source"] = "estimate"
+            try:
+                await self._add_step_tokens(
+                    task_id, step_id, _sum_usage["prompt"], _sum_usage["cached"],
+                    _sum_usage["completion"], record_last=False,
+                    step_type="summary", model=getattr(client, "_model", None),
+                    tier="power", source=_sum_usage.get("_source", "summary"))
+            except Exception as _te:  # noqa: BLE001
+                logger.warning(f"[DC:orch] summary token accounting failed "
+                               f"step={step_id}: {_te}")
         except (LlmError, LlmAborted) as e:
             logger.warning(f"[DC:orch] progress summary failed for step={step_id}: {e}")
         if not summary:
@@ -3521,6 +4829,12 @@ class Orchestrator:
     def _get_monitor_tools(self) -> list[dict]:
         return list(_MONITOR_TOOLS)
 
+    def _get_superagent_tools(self) -> list[dict]:
+        return list(_SUPERAGENT_TOOLS)
+
+    def _get_initial_monitor_tools(self) -> list[dict]:
+        return list(_INITIAL_MONITOR_TOOLS)
+
     def _get_gate_tools(self) -> list[dict]:
         return list(_GATE_TOOLS)
 
@@ -3619,6 +4933,37 @@ class Orchestrator:
                                    f"type={_ask_type}")
                     return ("[Error] dcflow_ask_user 仅需求分析师（type=requirement）"
                             "与计划制定者（type=plan）可用，本步骤类型无权向用户提问")
+        if name == "dcflow_adjust_flow" and step_id == "monitor-init":
+            logger.warning(f"[DC:orch] adjust_flow 越权拒绝 step={step_id}（初始分流）")
+            return ("[Error] 初始编排已收窄为分流决策：请在回复正文直接输出分流 JSON"
+                    '（{"flow": "standard", "requirement": true|false} 或 '
+                    '{"flow": "simple", "steps": [...]}），再用 dcflow_step_done 收尾'
+                    "——系统解析输出自动建流程，无需也不得调用 dcflow_adjust_flow")
+        if name in _SUPERAGENT_ONLY_TOOLS:
+            _sa_type = await self._step_type_of(task_id, step_id)
+            if _sa_type != SUPERAGENT_MODE:
+                logger.warning(f"[DC:orch] {name} 越权拒绝 step={step_id} type={_sa_type}")
+                return f"[Blocked] 工具 {name} 仅 SuperAgent 可用"
+        if name in _HALLUCINATED_ADJUST_TOOLS:
+            _mapped_action = _HALLUCINATED_ADJUST_TOOLS[name]
+            if step_id == "monitor-init":
+                logger.warning(f"[DC:orch] hallucinated {name} rejected step={step_id}（初始分流）")
+                return ("[Error] 初始编排已收窄为分流决策：请在回复正文直接输出分流 JSON"
+                        '（{"flow": "standard", "requirement": true|false} 或 '
+                        '{"flow": "simple", "steps": [...]}），再用 dcflow_step_done 收尾'
+                        "——系统解析输出自动建流程，无需也不得调用任何流程调整工具"
+                        f"（{name} 不是工具，add_steps 等只是 dcflow_adjust_flow 的 action 值）")
+            logger.info(f"[DC:orch] hallucinated tool {name} → "
+                        f"dcflow_adjust_flow(action={_mapped_action}) step={step_id}")
+            name = "dcflow_adjust_flow"
+            try:
+                _hargs = json.loads(arguments_str or "{}")
+                if not isinstance(_hargs, dict):
+                    _hargs = {}
+            except (ValueError, TypeError):
+                _hargs = {}
+            _hargs.setdefault("action", _mapped_action)
+            arguments_str = json.dumps(_hargs, ensure_ascii=False)
         try:
             args = json.loads(arguments_str or "{}")
             if not isinstance(args, dict):
@@ -3695,6 +5040,12 @@ class Orchestrator:
             func_name, params = _CTF_TOOL_FUNCS[name]
             fn_args = [str(args.get(k) or "") for k in params]
             return await asyncio.to_thread(getattr(ctf_tool, func_name), *fn_args)
+        if name == "dcflow_read_step_messages":
+            return await self._sa_read_step_messages(task_id, step_id, args)
+        if name == "dcflow_wait_step_rounds":
+            return await self._sa_wait_step_rounds(task_id, step_id, args)
+        if name == "dcflow_send_message":
+            return await self._sa_send_message(task_id, step_id, args)
         if self._tool_invoke is not None:
             result = await self._tool_invoke({"name": name, "args": args,
                                               "task_id": task_id, "step_id": step_id})
@@ -3715,6 +5066,215 @@ class Orchestrator:
         text = (str(result.get("result", "(无输出)")) if isinstance(result, dict)
                 else str(result))
         return self._file_write_nudge(task_id, step_id, name, args, text)
+
+
+    _SA_MSG_CONTENT_CAP = 2000
+    _SA_MSG_TOOL_OUT_CAP = 500
+    _SA_READ_LIMIT_CAP = 50
+    _SA_WAIT_POLL_S = 2.0
+    _SA_WAIT_HARD_CAP_S = 7200.0
+
+    async def _sa_resolve_target(self, task_id: str, step_id: str,
+                                 target: str) -> tuple:
+        from ..prompts.registry import is_hidden_step
+        target = str(target or "").strip()
+        if not target:
+            return None, "[Error] 缺少 step_id 参数"
+        if target == SUPERAGENT_STEP_ID:
+            return None, "[Error] 目标不得是 SuperAgent 自身（你自己的对话已在上下文中）"
+        task = await self._storage.get_task(task_id, include_hidden=True)
+        row = self._find_step(task, target) if task else None
+        if row is None:
+            return None, (f"[Error] 步骤不存在: {target}（用 dcflow_list_steps 查看当前有效 step_id）")
+        if is_hidden_step(row):
+            return None, f"[Error] 步骤 {target} 是系统隐藏步骤，不可访问"
+        return row, ""
+
+    @staticmethod
+    def _sa_format_messages(rows: list) -> str:
+        out: list[str] = []
+        for m in rows:
+            role = m.get("role", "")
+            rn = m.get("round_num")
+            head = f"[{role}" + (f" 轮{rn}" if isinstance(rn, int) and rn >= 0 else "") + "]"
+            content = str(m.get("content") or "").strip()
+            if role == "tool":
+                content = content[:Orchestrator._SA_MSG_TOOL_OUT_CAP]
+                out.append(f"{head} 工具输出: {content}")
+                continue
+            tc_raw = m.get("tool_calls")
+            if tc_raw:
+                try:
+                    tcs = json.loads(tc_raw) if isinstance(tc_raw, str) else tc_raw
+                except (ValueError, TypeError):
+                    tcs = []
+                for tc in (tcs or []):
+                    fn = (tc or {}).get("function") or {}
+                    out.append(f"{head} 工具调用: {fn.get('name', '')} "
+                               f"{str(fn.get('arguments') or '')[:300]}")
+            if content:
+                out.append(f"{head} {content[:Orchestrator._SA_MSG_CONTENT_CAP]}")
+        return "\n".join(out)
+
+    async def _sa_read_step_messages(self, task_id: str, step_id: str,
+                                     args: dict) -> str:
+        row, err = await self._sa_resolve_target(task_id, step_id,
+                                                 args.get("step_id"))
+        if err:
+            return err
+        target = row["step_id"]
+        try:
+            start = int(args.get("start") or 0)
+        except (ValueError, TypeError):
+            start = 0
+        try:
+            limit = int(args.get("limit") or 0)
+        except (ValueError, TypeError):
+            limit = 0
+        if limit <= 0:
+            return "[Error] limit 必须是正整数（1~50）"
+        limit = min(limit, self._SA_READ_LIMIT_CAP)
+        start = max(start, 0)
+        rows = await self._storage.get_step_messages(task_id, target)
+        rows = sorted(rows or [], key=lambda m: m.get("seq", 0))
+        rows = [m for m in rows if int(m.get("seq", 0)) >= start]
+        truncated = len(rows) > limit
+        rows = rows[:limit]
+        if not rows:
+            return (f"步骤 {target} 在 start={start} 之后暂无消息"
+                    f"（状态: {row.get('status', '')}）")
+        text = self._sa_format_messages(rows)
+        tail = ""
+        if truncated:
+            tail = (f"\n\n（已截断到 {limit} 条；续读传 start="
+                    f"{int(rows[-1].get('seq', 0)) + 1}）")
+        return (f"## 步骤 {target}（{row.get('title', '')}，状态: "
+                f"{row.get('status', '')}）对话（自 seq={start}，{len(rows)} 条）\n"
+                + text + tail)
+
+    async def _sa_wait_step_rounds(self, task_id: str, step_id: str,
+                                   args: dict) -> str:
+        row, err = await self._sa_resolve_target(task_id, step_id,
+                                                 args.get("step_id"))
+        if err:
+            return err
+        target = row["step_id"]
+        try:
+            n = int(args.get("n"))
+        except (ValueError, TypeError):
+            return "[Error] n 必须是整数（1~99）"
+        if not (0 < n < 100):
+            return f"[Error] n 必须在 1~99 之间（收到 {args.get('n')!r}）"
+        cancel_ev = self._cancel_event(task_id, SUPERAGENT_STEP_ID)
+        deadline = time.monotonic() + min(
+            self._SA_WAIT_HARD_CAP_S, max(600.0, n * 600.0))
+        note = ""
+
+        async def _round_snapshot() -> tuple:
+            rows = await self._storage.get_step_messages(task_id, target)
+            rows = sorted(rows or [], key=lambda m: m.get("seq", 0))
+            rnds = sorted({int(m.get("round_num")) for m in rows
+                           if isinstance(m.get("round_num"), int)
+                           and int(m.get("round_num")) >= 0})
+            return rows, rnds
+
+        _rows0, base_rounds = await _round_snapshot()
+        base_max = base_rounds[-1] if base_rounds else -1
+        while True:
+            task_now = await self._storage.get_task(task_id)
+            if not task_now or task_now.get("status") in ("completed", "abandoned"):
+                note = "（任务已进入终态，提前返回）"
+                break
+            if cancel_ev.is_set():
+                raise LlmAborted("wait_step_rounds 被用户打断")
+            if graceful.is_draining():
+                raise _StepGracefulDrain(step_id)
+            step_now = self._find_step(
+                await self._storage.get_task(task_id, include_hidden=True), target)
+            st = (step_now or {}).get("status", "")
+            rows, rnds = await _round_snapshot()
+            new_cnt = len([r for r in rnds if r > base_max])
+            if new_cnt >= n:
+                break
+            if st in ("completed", "skipped", "stopped"):
+                note = f"（目标步骤已 {st}，新增 {new_cnt}/{n} 轮，提前返回）"
+                break
+            if time.monotonic() >= deadline:
+                note = f"（等待超时，新增 {new_cnt}/{n} 轮，返回当前进度）"
+                break
+            await asyncio.sleep(self._SA_WAIT_POLL_S)
+        rnds_all = sorted({int(m.get("round_num")) for m in rows
+                           if isinstance(m.get("round_num"), int)
+                           and int(m.get("round_num")) >= 0})
+        keep = set(rnds_all[-10:])
+        last_rows = [m for m in rows
+                     if not (isinstance(m.get("round_num"), int)
+                             and int(m.get("round_num")) >= 0
+                             and int(m.get("round_num")) not in keep)]
+        text = self._sa_format_messages(last_rows[-120:])
+        return (f"## 步骤 {target}（{row.get('title', '')}）等待结束{note}：\n"
+                f"最后 {len(keep)} 轮对话（不足 10 轮有多少返多少）：\n" + text)
+
+    async def _sa_send_message(self, task_id: str, step_id: str,
+                               args: dict) -> str:
+        from .. import rest_api
+        row, err = await self._sa_resolve_target(task_id, step_id,
+                                                 args.get("step_id"))
+        if err:
+            return err
+        target = row["step_id"]
+        message = str(args.get("message") or "").strip()
+        if not message:
+            return "[Error] message 不能为空"
+        status = row.get("status", "")
+
+        async def _pub() -> None:
+            try:
+                await rest_api._publish_user_message(task_id, target, message, None)
+            except Exception:  # noqa: BLE001
+                logger.warning(f"[DC:superagent] send_message publish failed "
+                               f"task={task_id} target={target}")
+
+        try:
+            if status in ("active", "pending"):
+                await self._sm.handle_step_intervention(
+                    task_id, target, "send", message)
+                await _pub()
+                return (f"✓ 消息已排队发送给 {target}（状态 {status}）——"
+                        f"下一轮注入其对话，不打断执行")
+            if status == "stopped":
+                if self._running.get(task_id, False):
+                    await self.abort(task_id)
+                    await self.wait_stopped(task_id)
+                await self._sm.resume_step(task_id, target, message)
+                await _pub()
+                await self.start_task(task_id)
+                return f"✓ 已恢复 {target} 并注入消息，流程继续执行"
+            if status in ("completed", "skipped"):
+                if self._running.get(task_id, False):
+                    await self.abort(task_id)
+                    await self.wait_main_loop_stopped(task_id)
+                await self._sm.reset_flow_from_step(task_id, target)
+                await self._sm.handle_step_intervention(
+                    task_id, target, "send", message)
+                await _pub()
+                await self.start_task(task_id)
+                return (f"✓ 已回退到 {target} 续做重跑并注入消息（其后续步骤已重置，"
+                        f"完成后会再次通知你）")
+            await self._sm.handle_step_intervention(task_id, target, "send", message)
+            await _pub()
+            await self.start_task(task_id)
+            return f"✓ 消息已发送给 {target}（状态 {status}）"
+        except ValueError as e:
+            return f"[Error] 发送失败: {e}"
+        except Exception as e:  # noqa: BLE001
+            logger.exception(f"[DC:superagent] send_message failed task={task_id} "
+                             f"target={target}")
+            return f"[Error] 发送失败: {str(e)[:200]}"
+
+    async def wait_main_loop_stopped(self, task_id: str,
+                                     timeout: Optional[float] = None) -> None:
+        await self.wait_stopped(task_id, timeout or self._ABORT_WAIT)
 
     def _file_write_nudge(self, task_id: str, step_id: str, name: str,
                           args: dict, result_text: str) -> str:
@@ -4304,11 +5864,16 @@ class Orchestrator:
     async def _add_step_tokens(self, task_id: str, step_id: str,
                                prompt: int, cached: int, completion: int,
                                record_last: bool = True,
-                               context_tokens: Optional[int] = None) -> None:
+                               context_tokens: Optional[int] = None,
+                               step_type: Optional[str] = None,
+                               model: Optional[str] = None,
+                               tier: Optional[str] = None,
+                               source: str = "api_usage") -> None:
         try:
             await self._storage.add_step_tokens(
                 task_id, step_id, prompt, cached, completion,
-                context_tokens=context_tokens if context_tokens is not None else prompt)
+                context_tokens=context_tokens if context_tokens is not None else prompt,
+                step_type=step_type, model=model, tier=tier, source=source)
             self._publish(task_id, "stepTokensUpdated", {
                 "stepId": step_id, "prompt": prompt, "cached": cached,
                 "completion": completion,
@@ -4322,11 +5887,29 @@ class Orchestrator:
                     data = json.loads(raw["content"])
                 except (ValueError, TypeError):
                     data = {}
-            data[step_id] = prompt
-            await self._storage.save_artifact(task_id, "_flow", _LAST_PROMPT_TOKENS_ARTIFACT,
-                                              json.dumps(data), "text")
+            if prompt > 0:
+                data[step_id] = prompt
+                await self._storage.save_artifact(
+                    task_id, "_flow", _LAST_PROMPT_TOKENS_ARTIFACT,
+                    json.dumps(data), "text")
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[DC:orch] add_step_tokens failed step={step_id}: {e}")
+
+    async def _clear_last_prompt_tokens(self, task_id: str, step_id: str) -> None:
+        try:
+            raw = await self._storage.get_artifact(
+                task_id, "_flow", _LAST_PROMPT_TOKENS_ARTIFACT)
+            if not (raw and raw.get("content")):
+                return
+            data = json.loads(raw["content"])
+            if step_id in data:
+                del data[step_id]
+                await self._storage.save_artifact(
+                    task_id, "_flow", _LAST_PROMPT_TOKENS_ARTIFACT,
+                    json.dumps(data), "text")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[DC:orch] clear last_prompt_tokens failed "
+                           f"step={step_id}: {e}")
 
     async def _get_last_prompt_tokens(self, task_id: str, step_id: str) -> Optional[int]:
         try:
@@ -4405,6 +5988,8 @@ class Orchestrator:
                                "round_num": i}
                 if r.get("reasoning"):
                     entry["reasoning"] = r["reasoning"]
+                    if r.get("reasoning_signature"):
+                        entry["reasoning_signature"] = r["reasoning_signature"]
                 if tool_calls:
                     entry["tool_calls"] = json.dumps([
                         {"id": tc.get("call_id") or f"call_{i}_{j}", "type": "function",
@@ -4724,10 +6309,19 @@ class Orchestrator:
         from .. import rest_api
         await rest_api.submit_step_result({"task_id": task_id, "step_id": step_id})
 
-    def _is_cancelled(self, task_id: str) -> bool:
+    def _is_cancelled(self, task_id: str, step_id: str = "") -> bool:
+        if step_id == SUPERAGENT_STEP_ID:
+            ev = self._superagent_cancel_events.get(task_id)
+            return bool(ev is not None and ev.is_set())
         return bool(self._cancelled.get(task_id, False))
 
-    def _cancel_event(self, task_id: str) -> asyncio.Event:
+    def _cancel_event(self, task_id: str, step_id: str = "") -> asyncio.Event:
+        if step_id == SUPERAGENT_STEP_ID:
+            ev = self._superagent_cancel_events.get(task_id)
+            if ev is None:
+                ev = asyncio.Event()
+                self._superagent_cancel_events[task_id] = ev
+            return ev
         ev = self._cancel_events.get(task_id)
         if ev is None:
             ev = asyncio.Event()

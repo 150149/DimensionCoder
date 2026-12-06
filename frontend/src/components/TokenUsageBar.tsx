@@ -6,17 +6,17 @@ interface ContextMeterProps {
 }
 
 interface TokenMetricsProps {
-  startedAt: number | null
-  endedAt: number | null
-  active: boolean
+    startedAt: number | null
+    endedAt: number | null
+    active: boolean
     baseAt: number | null
     runDurationMs: number
-  outputDurationMs: number
-  ttftMs: number | null
-  requestCount: number
-  completion: number
-  roundFirstAt?: number | null
-  roundComp?: number
+    outputDurationMs: number
+    ttftMs: number | null
+    requestCount: number
+    completion: number
+    roundFirstAt?: number | null
+    roundComp?: number
 }
 
 function formatDuration(seconds: number): string {

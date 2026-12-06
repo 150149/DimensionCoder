@@ -1,8 +1,11 @@
-import {useCallback, useEffect, useState} from 'react'
+import {memo, useCallback, useEffect, useMemo, useState} from 'react'
 import {Link, useLocation, useNavigate} from 'react-router-dom'
 import {api} from '../api/client'
 import type {TaskSummary} from '../api/types'
-import ErrorToast from '../components/ErrorToast'
+import ToastShell from '../components/motion/ToastShell'
+import Fade from '../components/motion/Fade'
+import Collapse from '../components/motion/Collapse'
+import {AnimateList, MotionItem} from '../components/motion/AnimateList'
 import ConfirmDialog from '../components/ConfirmDialog'
 import CreateTaskModal from '../components/CreateTaskModal'
 import MiniProgress from '../components/MiniProgress'
@@ -11,19 +14,37 @@ import {useTaskPolling} from '../hooks/useTaskPolling'
 
 
 function stepLabel(task: TaskSummary): string {
+  const steps = task.steps || []
+  if (steps.some((s) => s.status === 'active' && s.awaiting_answer)) return '等待你的回答'
   if (task.mode === 'single') {
-    const chat = (task.steps || []).find((s) => s.step_id === 'chat')
+    const chat = steps.find((s) => s.step_id === 'chat')
     return chat && chat.status === 'active' ? '对话中' : '等待输入'
   }
-  const steps = task.steps || []
+  if (task.mode === 'superagent') {
+    const sa = steps.find((s) => s.step_id === 'superagent')
+    if (sa) return sa.status === 'active' ? '编排中' : '空闲'
+  }
   for (const s of steps) if (s.status === 'active') return s.title
   for (const s of steps) if (s.status === 'pending') return s.title
   if (task.status === 'completed') return '已完成'
   return task.status
 }
 
+export function formatTaskTime(iso?: string): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (isNaN(d.getTime())) return ''
+  const now = new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  if (d.toDateString() === now.toDateString()) {
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}`
+  }
+  const md = `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+  return d.getFullYear() === now.getFullYear() ? md : `${d.getFullYear()}-${md}`
+}
+
 export function isUnstarted(task: TaskSummary): boolean {
-  if (task.mode === 'single') return false
+  if (task.mode === 'single' || task.mode === 'superagent') return false
   if (task.status !== 'active') return false
   const steps = task.steps || []
   if (steps.length === 0) return false
@@ -32,6 +53,7 @@ export function isUnstarted(task: TaskSummary): boolean {
 
 export function taskStateClass(t: TaskSummary): string {
   const steps = t.steps || []
+  if (steps.some((s) => s.status === 'active' && s.awaiting_answer)) return 'st-ask'
   if (t.status === 'paused'
       && steps.some((s) => s.status === 'active' && s.human_attention === 'gate')) return 'st-gate'
   if (steps.some((s) => s.status === 'stopped')) return 'st-stopped'
@@ -48,6 +70,29 @@ function pausedFirstPending(t: TaskSummary): string | undefined {
       .find((s) => s.status === 'pending')?.step_id
 }
 
+export const RECENT_WINDOW_MS = 30 * 86400_000
+
+export function splitByRecency(tasks: TaskSummary[], nowMs: number): { recent: TaskSummary[]; older: TaskSummary[] } {
+  const sorted = [...tasks].sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1))
+  const recent: TaskSummary[] = []
+  const older: TaskSummary[] = []
+  for (const t of sorted) {
+    const ts = Date.parse(t.updated_at)
+    if (!isNaN(ts) && nowMs - ts < RECENT_WINDOW_MS) recent.push(t)
+    else older.push(t)
+  }
+  return {recent, older}
+}
+
+const OLDER_PAGE = 50
+
+function taskCardSig(t: TaskSummary): string {
+  const steps = (t.steps || []).map((s) =>
+      `${s.step_id}:${s.title}:${s.status}:${s.sort_order ?? ''}:${s.human_attention ?? ''}:${s.awaiting_answer ? 1 : 0}`)
+      .join(',')
+  return `${t.title}|${t.type}|${t.status}|${t.mode ?? ''}|${t.updated_at}|${steps}`
+}
+
 interface CreatedInfo {
   taskId: string
   title: string
@@ -60,6 +105,49 @@ interface SidebarProps {
 
 const noop = () => {
 }
+
+interface TaskCardProps {
+  task: TaskSummary
+  selected: boolean
+  onOpen: (task: TaskSummary) => void
+  onStart: (taskId: string, thenNavigate: boolean) => void
+}
+
+const TaskCard = memo(function TaskCard({task, selected, onOpen, onStart}: TaskCardProps) {
+  const stateClass = taskStateClass(task)
+  return (
+      <MotionItem
+          className={`task-card${selected ? ' selected' : ''}${stateClass ? ` ${stateClass}` : ''}`}
+          onClick={() => onOpen(task)}
+      >
+        <div className="title">
+          <span className="type-icon">
+            <Icon name={task.mode === 'single' ? 'message'
+                : task.mode === 'superagent' ? 'compass'
+                    : typeIconName(task.type)} size={14}/>
+          </span>
+          {task.title || 'Untitled'}
+        </div>
+        <MiniProgress steps={task.steps || []} pausedPendingId={pausedFirstPending(task)}/>
+        <div className="meta">
+          <span>{stepLabel(task)}</span>
+          <span>{formatTaskTime(task.updated_at)}</span>
+        </div>
+        {isUnstarted(task) && (
+            <button
+                className="resume-btn"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onStart(task.id, false)
+                }}
+            >
+              <Icon name="play" size={12}/>
+              启动
+            </button>
+        )}
+      </MotionItem>
+  )
+})
 
 export default function Sidebar({open = false, onClose = noop}: SidebarProps) {
   const navigate = useNavigate()
@@ -75,20 +163,19 @@ export default function Sidebar({open = false, onClose = noop}: SidebarProps) {
   const [confirmRestart, setConfirmRestart] = useState(false)
   const [restartMsg, setRestartMsg] = useState('')
   const [wsModalOpen, setWsModalOpen] = useState(false)
+  const [olderOpen, setOlderOpen] = useState(false)
+  const [olderLimit, setOlderLimit] = useState(OLDER_PAGE)
 
-  useEffect(() => {
-    if (!createdTask) return
-    const t = setTimeout(() => setCreatedTask(null), 10000)
-    return () => clearTimeout(t)
-  }, [createdTask])
 
-  useEffect(() => {
-    if (!restartMsg) return
-    const t = setTimeout(() => setRestartMsg(''), 3000)
-    return () => clearTimeout(t)
-  }, [restartMsg])
-
-  const loadTasks = useCallback(() => api.listTasks().then((data) => setTasks(data.tasks)), [])
+  const loadTasks = useCallback(() => api.listTasks().then((data) => {
+    setTasks((prev) => {
+      const byId = new Map(prev.map((t) => [t.id, t]))
+      return data.tasks.map((t) => {
+        const old = byId.get(t.id)
+        return old && taskCardSig(old) === taskCardSig(t) ? old : t
+      })
+    })
+  }), [])
   useTaskPolling(5000, loadTasks, [loadTasks, refreshTick])
 
   useEffect(() => {
@@ -108,7 +195,21 @@ export default function Sidebar({open = false, onClose = noop}: SidebarProps) {
   const pathMatch = location.pathname.match(/^\/task\/([^/]+)/)
   const selectedId = pathMatch ? pathMatch[1] : null
 
-  const sortedTasks = [...tasks].sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1))
+  const {recent, older} = useMemo(() => splitByRecency(tasks, Date.now()), [tasks])
+
+  useEffect(() => {
+    if (!selectedId) return
+    const idx = older.findIndex((t) => t.id === selectedId)
+    if (idx < 0) return
+    setOlderOpen(true)
+    setOlderLimit((n) => Math.max(n, idx + 1))
+  }, [older, selectedId])
+
+  const handleOpen = useCallback((t: TaskSummary) => {
+    navigate(t.mode === 'single' ? `/task/${t.id}/chat`
+        : t.mode === 'superagent' ? `/task/${t.id}/superagent`
+            : `/task/${t.id}`)
+  }, [navigate])
 
   const handleCreate = async () => {
     const text = desc.trim()
@@ -128,12 +229,13 @@ export default function Sidebar({open = false, onClose = noop}: SidebarProps) {
     setWsModalOpen(true)
   }
 
-  const doCreate = async (workspaceDir?: string, taskMode?: 'flow' | 'single') => {
+  const doCreate = async (workspaceDir?: string, taskMode?: 'flow' | 'superagent' | 'single') => {
     setCreating(true)
     try {
-      const extra: { workspace_dir?: string; mode?: 'flow' | 'single' } = {}
+      const extra: { workspace_dir?: string; mode?: 'flow' | 'superagent' | 'single' } = {}
       if (workspaceDir) extra.workspace_dir = workspaceDir
       if (taskMode === 'single') extra.mode = 'single'
+      if (taskMode === 'superagent') extra.mode = 'superagent'
       const res = Object.keys(extra).length
           ? await api.createTask(desc.trim(), extra)
           : await api.createTask(desc.trim())
@@ -142,6 +244,12 @@ export default function Sidebar({open = false, onClose = noop}: SidebarProps) {
         setCreatedTask(null)
         loadTasks()
         navigate(`/task/${res.task_id}/chat`)
+        return
+      }
+      if (taskMode === 'superagent') {
+        setCreatedTask(null)
+        loadTasks()
+        navigate(`/task/${res.task_id}/superagent`)
         return
       }
       setCreatedTask({taskId: res.task_id, title: res.title})
@@ -153,7 +261,7 @@ export default function Sidebar({open = false, onClose = noop}: SidebarProps) {
     }
   }
 
-  const handleStart = async (taskId: string, thenNavigate: boolean) => {
+  const handleStart = useCallback(async (taskId: string, thenNavigate: boolean) => {
     try {
       await api.startTask(taskId)
       setCreatedTask((cur) => (cur && cur.taskId === taskId ? null : cur))
@@ -162,7 +270,7 @@ export default function Sidebar({open = false, onClose = noop}: SidebarProps) {
     } catch (err) {
       setError(err instanceof Error ? err.message : '启动失败，请稍后重试')
     }
-  }
+  }, [navigate, loadTasks])
 
   const handleGracefulRestart = async () => {
     try {
@@ -175,61 +283,70 @@ export default function Sidebar({open = false, onClose = noop}: SidebarProps) {
 
   return (
       <>
-        {open && <div className="sidebar-backdrop" onClick={onClose}/>}
+        <Fade show={open} className="sidebar-backdrop" onClick={onClose}/>
         <aside className={`sidebar${open ? ' open' : ''}`}>
           <div className="header">
             <span className="dot"/> 工作流任务
           </div>
-          {createdTask && (
-              <div className="error-toast success">
-                {(() => {
-                  const t = tasks.find((x) => x.id === createdTask.taskId)
-                  const ready = !!t && (t.steps || []).length > 0
-                  return ready
-                      ? `任务已创建：${createdTask.title}`
-                      : `任务已创建：${createdTask.title}（AI 正在生成流程…）`
-                })()}
-              </div>
-          )}
+          <ToastShell
+              variant="success"
+              duration={10000}
+              message={
+                createdTask
+                    ? ((tasks.find((x) => x.id === createdTask.taskId)?.steps || []).length > 0
+                        ? `任务已创建：${createdTask.title}`
+                        : `任务已创建：${createdTask.title}（AI 正在生成流程…）`)
+                    : ''
+              }
+              onClose={() => setCreatedTask(null)}/>
           <div className="task-list">
-            {sortedTasks.length === 0 ? (
-                <div className="empty-state">
+            {tasks.length === 0 ? (
+                <div className="empty-state fade-in">
                   暂无任务
                   <br/>
                   在下方输入描述创建第一个任务
                 </div>
             ) : (
-                sortedTasks.map((t) => (
-                    <div
-                        key={t.id}
-                        className={`task-card${selectedId === t.id ? ' selected' : ''}${taskStateClass(t) ? ` ${taskStateClass(t)}` : ''}`}
-                        onClick={() => navigate(t.mode === 'single' ? `/task/${t.id}/chat` : `/task/${t.id}`)}
-                    >
-                      <div className="title">
-                <span className="type-icon">
-                  <Icon name={t.mode === 'single' ? 'message' : typeIconName(t.type)} size={14}/>
-                </span>
-                        {t.title || 'Untitled'}
+                <>
+                  <AnimateList>
+                    {recent.map((t) => (
+                        <TaskCard key={t.id} task={t} selected={selectedId === t.id}
+                                  onOpen={handleOpen} onStart={handleStart}/>
+                    ))}
+                  </AnimateList>
+                  {older.length > 0 && (
+                      <div className="older-section">
+                        <button
+                            type="button"
+                            className={`older-toggle${olderOpen ? ' open' : ''}`}
+                            aria-expanded={olderOpen}
+                            onClick={() => setOlderOpen((v) => !v)}
+                            title="更新于 30 天前的会话"
+                        >
+                          <span className="older-arrow"><Icon name="chevronRight" size={11} gap={0}/></span>
+                          更早的会话
+                          <span className="older-count">{older.length}</span>
+                        </button>
+                        <Collapse open={olderOpen} className="older-group">
+                          <AnimateList>
+                            {older.slice(0, olderLimit).map((t) => (
+                                <TaskCard key={t.id} task={t} selected={selectedId === t.id}
+                                          onOpen={handleOpen} onStart={handleStart}/>
+                            ))}
+                          </AnimateList>
+                          {older.length > olderLimit && (
+                              <button
+                                  type="button"
+                                  className="older-more"
+                                  onClick={() => setOlderLimit((n) => n + OLDER_PAGE)}
+                              >
+                                显示更多（剩余 {older.length - olderLimit}）
+                              </button>
+                          )}
+                        </Collapse>
                       </div>
-                      <MiniProgress steps={t.steps || []} pausedPendingId={pausedFirstPending(t)}/>
-                      <div className="meta">
-                        <span>{stepLabel(t)}</span>
-                        <span>{t.updated_at ? t.updated_at.substring(11, 16) : ''}</span>
-                      </div>
-                      {isUnstarted(t) && (
-                          <button
-                              className="resume-btn"
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                handleStart(t.id, false)
-                              }}
-                          >
-                            <Icon name="play" size={12}/>
-                            启动
-                          </button>
-                      )}
-                    </div>
-                ))
+                  )}
+                </>
             )}
           </div>
           <div className="new-task-box">
@@ -258,8 +375,9 @@ export default function Sidebar({open = false, onClose = noop}: SidebarProps) {
               </button>
             </div>
           </div>
-          {error && <ErrorToast message={error} onClose={() => setError('')}/>}
-          {restartMsg && <div className="error-toast success">{restartMsg}</div>}
+          <ToastShell message={error} onClose={() => setError('')} duration={3000}/>
+          <ToastShell variant="success" duration={3000} message={restartMsg}
+                      onClose={() => setRestartMsg('')}/>
           <CreateTaskModal
               open={wsModalOpen}
               onConfirm={(workspaceDir, taskMode) => {

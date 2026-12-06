@@ -1,12 +1,15 @@
+import type {CSSProperties} from 'react'
 import {useCallback, useEffect, useMemo, useState} from 'react'
 import {Navigate, useNavigate} from 'react-router-dom'
 import {api} from '../api/client'
-import type {StepDef, StepStats, StepTokens, TaskSummary, TaskUpdatedEvent} from '../api/types'
+import type {StepDef, StepStats, StepStatsUpdatedEvent, StepTokens, TaskSummary, TaskUpdatedEvent} from '../api/types'
 import ConfirmDialog from '../components/ConfirmDialog'
-import ErrorToast from '../components/ErrorToast'
+import ToastShell from '../components/motion/ToastShell'
+import ModalShell from '../components/motion/ModalShell'
 import InterveneBar from '../components/InterveneBar'
 import ProgressRail from '../components/ProgressRail'
 import {TokenDetails, TokenMetrics} from '../components/TokenUsageBar'
+import {buildFlowNodes as buildFlowNodesGeneric} from '../utils/flowNodes'
 import {Icon} from '../components/icons'
 import {useStepStream} from '../hooks/useStepStream'
 import CodeTab from '../editor/CodeTab'
@@ -47,31 +50,7 @@ function extractAiFiles(artifacts: unknown): string[] {
 function buildFlowNodes(
     groupSteps: StepDef[],
 ): Array<{ kind: 'single'; step: StepDef } | { kind: 'parallel'; steps: StepDef[] }> {
-  const nodes: Array<{ kind: 'single'; step: StepDef } | { kind: 'parallel'; steps: StepDef[] }> = []
-  let i = 0
-  while (i < groupSteps.length) {
-    const cur = groupSteps[i]
-    const next = groupSteps[i + 1]
-    const linked = (a: StepDef, b: StepDef) =>
-        a.parallel_with?.includes(b.step_id) || b.parallel_with?.includes(a.step_id)
-    if (next && linked(cur, next)) {
-      const group = [cur, next]
-      let j = i + 2
-      while (j < groupSteps.length) {
-        const cand = groupSteps[j]
-        if (group.some((g) => linked(g, cand))) {
-          group.push(cand)
-          j++
-        } else break
-      }
-      nodes.push({kind: 'parallel', steps: group})
-      i = j
-    } else {
-      nodes.push({kind: 'single', step: cur})
-      i++
-    }
-  }
-  return nodes
+  return buildFlowNodesGeneric(groupSteps)
 }
 
 function cardClass(s: StepDef, taskStatus: string, firstPendingId?: string): string {
@@ -100,6 +79,11 @@ function fcBadge(s: StepDef, taskStatus: string, firstPendingId?: string): strin
   if (s.status === 'skipped') return '已跳过'
   if (taskStatus === 'paused' && s.status === 'pending' && s.step_id === firstPendingId) return '暂停中'
   return '待执行'
+}
+
+function isVirtualStepId(sid: string): boolean {
+  return sid.startsWith('monitor-') || sid === 'review' || sid === 'report'
+      || sid.startsWith('_')
 }
 
 function badgeClass(s: StepDef): string {
@@ -177,7 +161,43 @@ export default function FlowOverview({taskId}: FlowOverviewProps) {
       }
     })
   }, [taskId, loadTask])
-  useStepStream(taskId ?? '', '__task__', {onTaskUpdated: handleTaskUpdated}, () => true)
+  const handleStepStatsUpdated = useCallback((e: StepStatsUpdatedEvent) => {
+    const st = e.stats
+    if (isVirtualStepId(e.stepId)) {
+      setStepTokens((prev) => ({
+        ...prev,
+        [e.stepId]: {
+          token_prompt: st.token_prompt ?? prev[e.stepId]?.token_prompt ?? 0,
+          token_cached: st.token_cached ?? prev[e.stepId]?.token_cached ?? 0,
+          token_completion: st.token_completion ?? prev[e.stepId]?.token_completion ?? 0,
+        },
+      }))
+      setStepStats((prev) => ({...prev, [e.stepId]: st}))
+      return
+    }
+    setTask((prev) => {
+      if (!prev || !prev.steps.some((s) => s.step_id === e.stepId)) return prev
+      return {
+        ...prev,
+        steps: prev.steps.map((s) => (s.step_id === e.stepId ? {
+          ...s,
+          token_prompt: st.token_prompt ?? s.token_prompt,
+          token_cached: st.token_cached ?? s.token_cached,
+          token_completion: st.token_completion ?? s.token_completion,
+          context_tokens: st.context_tokens ?? s.context_tokens,
+          requests: st.requests ?? s.requests,
+          ttft_total_ms: st.ttft_total_ms ?? s.ttft_total_ms,
+          ttft_samples: st.ttft_samples ?? s.ttft_samples,
+          output_duration_ms: st.output_duration_ms ?? s.output_duration_ms,
+          run_duration_ms: st.run_duration_ms ?? s.run_duration_ms,
+        } : s)),
+      }
+    })
+  }, [])
+  useStepStream(taskId ?? '', '__task__', {
+    onTaskUpdated: handleTaskUpdated,
+    onStepStatsUpdated: handleStepStatsUpdated,
+  }, () => true)
   useEffect(() => {
     loadTask()
   }, [loadTask])
@@ -422,10 +442,16 @@ export default function FlowOverview({taskId}: FlowOverviewProps) {
     return <Navigate to={`/task/${taskId}/chat`} replace/>
   }
 
+  const isSa = task.mode === 'superagent'
+
   const steps = task.steps || []
   const sortedSteps = [...steps].sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0))
   const firstPendingId = sortedSteps.find((s) => s.status === 'pending')?.step_id
   const nodes = buildFlowNodes(sortedSteps)
+  const maxParallelCols = nodes.reduce(
+      (max, n) => Math.max(max, n.kind === 'parallel' ? n.steps.length : 1),
+      1,
+  )
   const nodeLo = (n: (typeof nodes)[number]) =>
       n.kind === 'single' ? (n.step.sort_order ?? 0) : Math.min(...n.steps.map((s) => s.sort_order ?? 0))
   const nodeHi = (n: (typeof nodes)[number]) =>
@@ -475,23 +501,27 @@ export default function FlowOverview({taskId}: FlowOverviewProps) {
       : undefined
   const reportDone = task.status === 'completed'
 
-  const renderStepCard = (s: StepDef) => {
+  const renderStepCard = (s: StepDef, inParallel = false) => {
     const isGate = s.status === 'active' && s.human_attention === 'gate' && task.status === 'paused'
+    const badge = (
+        <span className={badgeClass(s)}>{fcBadge(s, task.status, firstPendingId)}</span>
+    )
     return (
         <div
             key={s.step_id}
-            className={cardClass(s, task.status, firstPendingId)}
+            className={`${cardClass(s, task.status, firstPendingId)}${inParallel ? ' card-parallel' : ''}`}
             onClick={() => navigate(`/task/${taskId}/step/${s.step_id}`)}
         >
           <div className="fc-row">
             <div className={`fc-status fc-s-${fcStatus(s)}`}/>
             <span className="fc-name">{s.title}</span>
-            <span className={badgeClass(s)}>{fcBadge(s, task.status, firstPendingId)}</span>
+            {!inParallel && badge}
           </div>
           <div className="fc-meta">
             <span className={`model-dot ${s.model_tier === 'light' ? 'model-dot-light' : 'model-dot-power'}`}/>
             {s.model_tier === 'light' ? '轻量' : '强力'}
             <span>{s.required ? '必做' : '可选'}</span>
+            {inParallel && badge}
           </div>
           {isGate &&
               (s.has_decision_pkg ? (
@@ -558,6 +588,13 @@ export default function FlowOverview({taskId}: FlowOverviewProps) {
   return (
       <>
         <div className="top-bar">
+          {isSa && (
+              <a className="back-btn" onClick={() => navigate(`/task/${taskId}/superagent`)}
+                 title="返回 SuperAgent 对话（发消息/看督导过程）">
+                <Icon name="arrowLeft" size={13} gap={2}/>
+                SuperAgent 对话
+              </a>
+          )}
           <div className="tb-title-group">
           <span className="task-header">
             {task.title || 'Untitled'}
@@ -574,7 +611,7 @@ export default function FlowOverview({taskId}: FlowOverviewProps) {
           </div>
           <div className="tb-tools">
             <div className="flow-actions">
-              {unstarted && (
+              {unstarted && !isSa && (
                   <button className="btn btn-accent" onClick={handleStart}>
                     <Icon name="play" size={13}/>
                     启动任务
@@ -607,14 +644,16 @@ export default function FlowOverview({taskId}: FlowOverviewProps) {
                     恢复全部
                   </button>
               )}
-              <button
-                  className={`btn auto-approve-toggle${task?.auto_approve ? ' active' : ''}`}
-                  onClick={handleToggleAutoApprove}
-                  title="自动审批：用户不在线时 gate 审批自动走决策路径放行"
-              >
-                <span className="toggle-dot"/>
-                自动审批
-              </button>
+              {!isSa && (
+                  <button
+                      className={`btn auto-approve-toggle${task?.auto_approve ? ' active' : ''}`}
+                      onClick={handleToggleAutoApprove}
+                      title="自动审批：用户不在线时 gate 审批自动走决策路径放行"
+                  >
+                    <span className="toggle-dot"/>
+                    自动审批
+                  </button>
+              )}
               <button className="btn btn-danger" onClick={() => setConfirmDelete(true)}>
                 <Icon name="trash" size={13}/>
                 删除
@@ -643,7 +682,7 @@ export default function FlowOverview({taskId}: FlowOverviewProps) {
             />
         )}
         {view === 'flow' && (
-            <div className="flow-view">
+            <div className="flow-view fade-in">
               <div className="progress-wrap">
                 <ProgressRail
                     steps={sortedSteps}
@@ -657,12 +696,22 @@ export default function FlowOverview({taskId}: FlowOverviewProps) {
                         <div className="empty-state">
                           工作区为空：请在设置页配置项目目录，或将代码放入默认工作区（设置页 projectRoot）
                         </div>
+                    ) : isSa ? (
+                        <div className="empty-state">
+                          SuperAgent 正在编排流程…步骤创建后会实时出现在这里
+                          （编排对话请点左上角「SuperAgent 对话」）
+                        </div>
                     ) : (
                         <Navigate to={`/task/${taskId}/monitor/monitor-init`} replace/>
                     )
                 ) : (
                     <>
-                      <div className="flow-branch">
+                      <div
+                          className={`flow-branch${maxParallelCols > 1 ? ' has-parallel' : ''}`}
+                          style={maxParallelCols > 1
+                              ? ({'--flow-cols': maxParallelCols} as CSSProperties)
+                              : undefined}
+                      >
                         {nodes.map((node, ni) => {
                           const prev = nodes[ni - 1]
                           const prevDone =
@@ -712,7 +761,7 @@ export default function FlowOverview({taskId}: FlowOverviewProps) {
                           ) : null
                           return (
                               <div className={`flow-node${node.kind === 'parallel' ? ' flow-node-parallel' : ''}`} key={ni}>
-                                {ni === 0 && (
+                                {ni === 0 && !isSa && (
                                     <div className="flow-link flow-link-plan">
                                       <span className="flow-link-seg"/>
                                       <button
@@ -743,58 +792,60 @@ export default function FlowOverview({taskId}: FlowOverviewProps) {
                           )
                         })}
                       </div>
-                      <div className="flow-phase flow-phase-final">
-                        <div className="flow-branch">
-                          <div className="flow-node">
-                            <div className={`flow-link${reportDone ? ' flow-link-done' : ''}`}>
-                              <span className="flow-link-seg"/>
-                              {reportDone && (
-                                  <button
-                                      className="flow-link-btn"
-                                      title="查看最终审查"
-                                      onClick={(e) => {
-                                        e.stopPropagation()
-                                        navigate(`/task/${taskId}/monitor/review`)
-                                      }}
-                                  >
+                      {!isSa && (
+                          <div className="flow-phase flow-phase-final">
+                            <div className="flow-branch">
+                              <div className="flow-node">
+                                <div className={`flow-link${reportDone ? ' flow-link-done' : ''}`}>
+                                  <span className="flow-link-seg"/>
+                                  {reportDone && (
+                                      <button
+                                          className="flow-link-btn"
+                                          title="查看最终审查"
+                                          onClick={(e) => {
+                                            e.stopPropagation()
+                                            navigate(`/task/${taskId}/monitor/review`)
+                                          }}
+                                      >
                       <span className="link-icon">
                         <Icon name="file" size={12} gap={0}/>
                       </span>
-                                  </button>
-                              )}
-                              {phaseFallback.map(([sid, m]) => (
-                                  <button
-                                      key={sid}
-                                      className={`flow-link-btn${m.status === 'active' ? ' active' : ''}`}
-                                      title={m.status === 'active' ? 'Monitor 思考进行中' : '查看 Monitor 思考过程'}
-                                      onClick={(e) => {
-                                        e.stopPropagation()
-                                        navigate(`/task/${taskId}/monitor/${sid}`)
-                                      }}
-                                  >
+                                      </button>
+                                  )}
+                                  {phaseFallback.map(([sid, m]) => (
+                                      <button
+                                          key={sid}
+                                          className={`flow-link-btn${m.status === 'active' ? ' active' : ''}`}
+                                          title={m.status === 'active' ? 'Monitor 思考进行中' : '查看 Monitor 思考过程'}
+                                          onClick={(e) => {
+                                            e.stopPropagation()
+                                            navigate(`/task/${taskId}/monitor/${sid}`)
+                                          }}
+                                      >
                       <span className="link-icon">
                         <Icon name="eye" size={12} gap={0}/>
                       </span>
-                                  </button>
-                              ))}
-                              <span className="flow-link-seg"/>
-                            </div>
-                            <div
-                                className={`flow-card${reportDone ? '' : ' card-pending'}`}
-                                onClick={() => navigate(`/task/${taskId}/monitor/report`)}
-                            >
-                              <div className="fc-row">
-                                <div className={`fc-status fc-s-${reportDone ? 'done' : 'pending'}`}/>
-                                <span className="fc-name">产出报告</span>
-                                <span className={`fc-badge badge-${reportDone ? 'done' : 'pending'}`}>
+                                      </button>
+                                  ))}
+                                  <span className="flow-link-seg"/>
+                                </div>
+                                <div
+                                    className={`flow-card${reportDone ? '' : ' card-pending'}`}
+                                    onClick={() => navigate(`/task/${taskId}/monitor/report`)}
+                                >
+                                  <div className="fc-row">
+                                    <div className={`fc-status fc-s-${reportDone ? 'done' : 'pending'}`}/>
+                                    <span className="fc-name">产出报告</span>
+                                    <span className={`fc-badge badge-${reportDone ? 'done' : 'pending'}`}>
                       {reportDone ? '已完成' : '待生成'}
                     </span>
+                                  </div>
+                                  <div className="fc-meta">流程整体产出汇总与最终答案</div>
+                                </div>
                               </div>
-                              <div className="fc-meta">流程整体产出汇总与最终答案</div>
                             </div>
                           </div>
-                        </div>
-                      </div>
+                      )}
                     </>
                 )}
               </div>
@@ -827,43 +878,37 @@ export default function FlowOverview({taskId}: FlowOverviewProps) {
             onCancel={() => setConfirmForce(false)}
             confirmText="确认介入"
         />
-        {rejectStep && (
-            <div
-                className="modal-overlay show"
+        <ModalShell open={rejectStep !== null}
+                    onRequestClose={() => {
+                      setRejectStep(null)
+                      setRejectReason('')
+                    }}>
+          <h3>拒绝审批</h3>
+          <div className="field">
+            <div className="field-label">原因（必填）</div>
+            <textarea
+                rows={3}
+                placeholder="请输入拒绝原因"
+                value={rejectReason}
+                onChange={(e) => setRejectReason(e.target.value)}
+            />
+          </div>
+          <div className="modal-actions">
+            <button
                 onClick={() => {
                   setRejectStep(null)
                   setRejectReason('')
                 }}
             >
-              <div className="modal" onClick={(e) => e.stopPropagation()}>
-                <h3>拒绝审批</h3>
-                <div className="field">
-                  <div className="field-label">原因（必填）</div>
-                  <textarea
-                      rows={3}
-                      placeholder="请输入拒绝原因"
-                      value={rejectReason}
-                      onChange={(e) => setRejectReason(e.target.value)}
-                  />
-                </div>
-                <div className="modal-actions">
-                  <button
-                      onClick={() => {
-                        setRejectStep(null)
-                        setRejectReason('')
-                      }}
-                  >
-                    取消
-                  </button>
-                  <button className="primary" disabled={!rejectReason.trim()} onClick={handleRejectConfirm}>
-                    确认拒绝
-                  </button>
-                </div>
-              </div>
-            </div>
-        )}
-        {error && <ErrorToast message={error} onClose={() => setError('')}/>}
-        {sentToast && <ErrorToast variant="success" message={sentToast} onClose={() => setSentToast('')}/>}
+              取消
+            </button>
+            <button className="primary" disabled={!rejectReason.trim()} onClick={handleRejectConfirm}>
+              确认拒绝
+            </button>
+          </div>
+        </ModalShell>
+        <ToastShell message={error} onClose={() => setError('')}/>
+        <ToastShell variant="success" message={sentToast} onClose={() => setSentToast('')}/>
       </>
   )
 }

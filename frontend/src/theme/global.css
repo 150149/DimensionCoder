@@ -35,6 +35,10 @@
     --dtc-output: #7c3aed;
     --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
     --font-code: "SF Mono", "Fira Code", "Consolas", monospace;
+    --dur-fast: 0.15s;
+    --dur-base: 0.2s;
+    --dur-slow: 0.3s;
+    --ease-standard: ease;
 }
 
 * {
@@ -121,7 +125,7 @@ button {
     font-size: 13px;
     font-weight: 600;
     cursor: pointer;
-    transition: all 0.15s ease;
+    transition: all var(--dur-fast) var(--ease-standard);
     white-space: nowrap;
     line-height: 1.4;
 }
@@ -244,7 +248,9 @@ button {
     border-radius: var(--radius);
     padding: 12px 14px;
     cursor: pointer;
-    transition: all 0.15s ease;
+    transition: background-color var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard),
+    box-shadow var(--dur-fast) var(--ease-standard);
     position: relative;
     box-shadow: var(--shadow-sm);
 }
@@ -263,6 +269,10 @@ button {
 .task-card.st-paused,
 .task-card.st-abandoned {
     opacity: 0.85;
+}
+
+.task-card.st-ask {
+    border-left: 3px solid var(--orange);
 }
 
 .task-card .title {
@@ -304,6 +314,7 @@ button {
     border-radius: 3px;
     flex: 1;
     min-width: 6px;
+    transition: background-color var(--dur-slow) var(--ease-standard);
 }
 
 .mini-fold-badge {
@@ -360,7 +371,7 @@ button {
     z-index: 2;
     background: transparent;
     border: none;
-    transition: all 0.15s;
+    transition: all var(--dur-fast) var(--ease-standard);
 }
 
 .task-card .delete-btn:hover {
@@ -370,6 +381,85 @@ button {
 
 .task-card .delete-btn svg {
     margin: 0;
+}
+
+.older-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.older-toggle {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text2);
+    background: transparent;
+    border: none;
+    border-radius: var(--radius);
+    cursor: pointer;
+    text-align: left;
+    transition: background-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard);
+}
+
+.older-toggle:hover {
+    background: var(--bg-subtle);
+    color: var(--text);
+}
+
+.older-arrow {
+    width: 14px;
+    display: inline-flex;
+    color: var(--muted);
+    flex-shrink: 0;
+}
+
+.older-arrow svg {
+    margin: 0;
+    transition: transform var(--dur-fast) var(--ease-standard);
+}
+
+.older-toggle.open .older-arrow svg {
+    transform: rotate(90deg);
+}
+
+.older-count {
+    margin-left: auto;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--muted);
+    background: var(--bg-subtle);
+    border-radius: 999px;
+    padding: 1px 7px;
+}
+
+.older-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.older-more {
+    padding: 6px;
+    font-family: inherit;
+    font-size: 12px;
+    color: var(--text2);
+    background: transparent;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    cursor: pointer;
+    transition: border-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard);
+}
+
+.older-more:hover {
+    border-color: var(--accent);
+    color: var(--accent);
 }
 
 .new-task-box {
@@ -392,7 +482,7 @@ button {
     outline: none;
     resize: none;
     min-height: 64px;
-    transition: border-color 0.15s, box-shadow 0.15s;
+    transition: border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard);
 }
 
 .new-task-box textarea:focus {
@@ -416,7 +506,7 @@ button {
     font-size: 13px;
     cursor: pointer;
     font-weight: 600;
-    transition: all 0.15s;
+    transition: all var(--dur-fast) var(--ease-standard);
 }
 
 .new-task-box button.primary {
@@ -465,7 +555,7 @@ button {
     position: fixed;
     inset: 0;
     background: rgba(24, 24, 27, 0.45);
-    z-index: 100;
+    z-index: 200;
     justify-content: center;
     align-items: flex-start;
     padding-top: 72px;
@@ -486,7 +576,7 @@ button {
     display: flex;
     flex-direction: column;
     gap: 18px;
-    animation: modalIn 0.2s ease;
+    animation: modalIn var(--dur-base) var(--ease-standard);
     border: 1px solid rgba(228, 228, 231, 0.6);
 }
 
@@ -525,7 +615,7 @@ button {
     outline: none;
     resize: vertical;
     background: var(--bg-card);
-    transition: border-color 0.15s, box-shadow 0.15s;
+    transition: border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard);
 }
 
 .modal .field textarea:focus {
@@ -556,7 +646,7 @@ button {
     color: var(--text);
     font-size: 13px;
     cursor: pointer;
-    transition: border-color 0.15s;
+    transition: border-color var(--dur-fast) var(--ease-standard);
     font-weight: 500;
 }
 
@@ -572,7 +662,7 @@ button {
 .cs-trigger .arrow {
     font-size: 10px;
     color: var(--muted);
-    transition: transform 0.15s;
+    transition: transform var(--dur-fast) var(--ease-standard);
 }
 
 .cs-trigger.open .arrow {
@@ -603,7 +693,7 @@ button {
     font-size: 13px;
     color: var(--text);
     cursor: pointer;
-    transition: background 0.1s;
+    transition: background var(--dur-fast) var(--ease-standard);
     font-weight: 500;
 }
 
@@ -632,7 +722,7 @@ button {
     font-size: 13px;
     cursor: pointer;
     font-weight: 600;
-    transition: all 0.15s;
+    transition: all var(--dur-fast) var(--ease-standard);
 }
 
 .modal .modal-actions button:hover {
@@ -671,7 +761,7 @@ button {
     cursor: pointer;
     text-align: left;
     position: relative;
-    transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+    transition: border-color var(--dur-fast) var(--ease-standard), background var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard);
 }
 
 .opt-card:hover {
@@ -705,6 +795,18 @@ button {
     font-size: 11.5px;
     color: var(--text2);
     line-height: 1.45;
+}
+
+.modal-create {
+    max-width: 580px;
+}
+
+.opt-cards--modes {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.opt-cards--modes .opt-card-desc {
+    font-size: 11px;
 }
 
 .ws-path-row {
@@ -742,7 +844,7 @@ button {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    transition: all 0.15s;
+    transition: all var(--dur-fast) var(--ease-standard);
 }
 
 .ws-chip:hover {
@@ -774,7 +876,7 @@ button {
     color: var(--text2);
     cursor: pointer;
     flex-shrink: 0;
-    transition: all 0.15s;
+    transition: all var(--dur-fast) var(--ease-standard);
 }
 
 .btn-icon:hover {
@@ -859,7 +961,7 @@ button {
     color: var(--text);
     font-size: 13px;
     cursor: pointer;
-    transition: background 0.1s, color 0.1s;
+    transition: background var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
 }
 
 .ws-dir-item:hover {
@@ -910,7 +1012,8 @@ button {
     justify-content: center;
     font-size: 8px;
     font-weight: 700;
-    transition: transform 0.15s;
+    transition: transform var(--dur-fast) var(--ease-standard),
+    background-color var(--dur-slow) var(--ease-standard);
 }
 
 .pt-step:hover .pt-dot {
@@ -986,6 +1089,7 @@ button {
     background: #e8e8ec;
     flex-shrink: 0;
     margin-bottom: 9px;
+    transition: background-color var(--dur-slow) var(--ease-standard);
 }
 
 .pt-rail-done {
@@ -1026,6 +1130,10 @@ button {
     max-width: 640px;
 }
 
+.flow-branch.has-parallel {
+    max-width: 100%;
+}
+
 .flow-phase-final {
     width: 100%;
     max-width: 640px;
@@ -1051,7 +1159,7 @@ button {
     background: #d4d4d8;
     flex-shrink: 0;
     border-radius: 1px;
-    transition: background 0.3s;
+    transition: background var(--dur-slow) var(--ease-standard);
 }
 
 .flow-link-done .flow-link-seg {
@@ -1064,13 +1172,14 @@ button {
     width: 100%;
     justify-content: center;
     align-items: flex-start;
+    flex-wrap: wrap;
 }
 
 .flow-parallel-row .flow-card {
     margin-bottom: 0;
-    flex: 1;
-    max-width: none;
-    min-width: 0;
+    flex: 1 1 200px;
+    min-width: 150px;
+    max-width: 320px;
 }
 
 .flow-parallel-row .flow-card + .flow-card {
@@ -1091,7 +1200,7 @@ button {
     width: 100%;
     max-width: 640px;
     cursor: pointer;
-    transition: all 0.15s ease;
+    transition: all var(--dur-fast) var(--ease-standard);
     box-shadow: var(--shadow-sm);
     margin-bottom: 10px;
     position: relative;
@@ -1250,7 +1359,7 @@ button {
     margin-right: 6px;
     display: inline-flex;
     align-items: center;
-    transition: all 0.15s;
+    transition: all var(--dur-fast) var(--ease-standard);
 }
 
 .gate-btn:hover {
@@ -1269,7 +1378,7 @@ button {
     font-weight: 600;
     display: inline-flex;
     align-items: center;
-    transition: all 0.15s;
+    transition: all var(--dur-fast) var(--ease-standard);
 }
 
 .reject-btn:hover {
@@ -1288,7 +1397,7 @@ button {
     font-weight: 600;
     display: inline-flex;
     align-items: center;
-    transition: all 0.15s;
+    transition: all var(--dur-fast) var(--ease-standard);
 }
 
 .resume-btn:hover {
@@ -1309,7 +1418,7 @@ button {
     align-items: center;
     gap: 4px;
     line-height: 1.4;
-    transition: all 0.15s;
+    transition: all var(--dur-fast) var(--ease-standard);
 }
 
 .task-card .resume-btn:hover {
@@ -1373,7 +1482,7 @@ button {
     justify-content: center;
     padding: 0;
     cursor: pointer;
-    transition: all 0.15s;
+    transition: all var(--dur-fast) var(--ease-standard);
     background: var(--bg-card);
     border: 1.5px solid #c7d2fe;
     color: var(--accent);
@@ -1547,7 +1656,7 @@ button {
     align-items: center;
     white-space: nowrap;
     line-height: 1.4;
-    transition: all 0.15s;
+    transition: all var(--dur-fast) var(--ease-standard);
 }
 
 .flow-tabs .tab-btn + .tab-btn, .seg-tabs .seg-btn + .seg-btn {
@@ -1624,6 +1733,7 @@ button {
     flex-direction: column;
     gap: 16px;
     position: relative;
+    overflow-anchor: auto;
 }
 
 .top-bar .step-header {
@@ -1706,6 +1816,14 @@ button {
     contain-intrinsic-size: auto 160px;
 }
 
+.chat-log > .msg-user {
+    content-visibility: visible;
+}
+
+.chat-log > :nth-last-child(-n+4) {
+    content-visibility: visible;
+}
+
 
 .history-fold {
     display: flex;
@@ -1721,7 +1839,7 @@ button {
     border-radius: 14px;
     padding: 5px 14px;
     cursor: pointer;
-    transition: color .15s, border-color .15s;
+    transition: color var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard);
 }
 
 .history-load-more:hover:not(:disabled) {
@@ -1761,7 +1879,7 @@ button {
     font-weight: 600;
     color: var(--system-icon);
     background: rgba(124, 58, 237, 0.04);
-    transition: background 0.15s;
+    transition: background var(--dur-fast) var(--ease-standard);
 }
 
 .msg-system .sys-header:hover {
@@ -1769,14 +1887,14 @@ button {
 }
 
 .msg-system .sys-header .arrow {
-    transition: transform 0.15s;
+    transition: transform var(--dur-fast) var(--ease-standard);
     font-size: 10px;
     display: inline-flex;
 }
 
 .msg-system .sys-header .arrow svg {
     margin: 0;
-    transition: transform 0.15s;
+    transition: transform var(--dur-fast) var(--ease-standard);
 }
 
 .msg-system.collapsed .sys-header .arrow svg {
@@ -1841,6 +1959,156 @@ button {
     font-size: 13px;
     line-height: 1.6;
     word-break: break-word;
+}
+
+.msg-editable {
+    position: relative;
+    display: flex;
+}
+
+.msg-editable:hover {
+    z-index: 10;
+}
+
+.msg-editable .user-bubble {
+    flex: 1;
+    min-width: 0;
+}
+
+.msg-hover-actions {
+    display: flex;
+    position: absolute;
+    top: 100%;
+    right: 0;
+    padding: 6px 0 4px 12px;
+    gap: 2px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--dur-fast) var(--ease-standard);
+}
+
+.msg-editable:hover .msg-hover-actions {
+    opacity: 1;
+    pointer-events: auto;
+}
+
+@media (hover: none), (pointer: coarse) {
+    .msg-hover-actions {
+        opacity: 0.6;
+        pointer-events: auto;
+    }
+
+    .msg-hover-actions button {
+        opacity: 0.75;
+    }
+}
+
+.msg-hover-actions button {
+    width: 28px;
+    height: 28px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    background: transparent;
+    color: var(--text2);
+    cursor: pointer;
+    padding: 0;
+    border-radius: 8px;
+    opacity: 0.75;
+    transition: background var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+
+.msg-hover-actions button:hover {
+    background: var(--bg);
+    color: #4f46e5;
+    opacity: 1;
+}
+
+.msg-copy-btn.copied {
+    color: var(--green);
+    opacity: 1;
+}
+
+.msg-edit-btn:disabled {
+    opacity: 0.3;
+    cursor: not-allowed;
+}
+
+.msg-editing {
+    width: 100%;
+    background: none;
+    padding: 0;
+}
+
+.msg-edit-box {
+    width: 100%;
+}
+
+.msg-edit-box textarea {
+    width: 100%;
+    min-height: 64px;
+    resize: none;
+    overflow-y: auto;
+    background: var(--bg-card);
+    color: var(--text);
+    border: 1px solid #e4e4e7;
+    border-radius: 16px;
+    padding: 12px 16px;
+    font-size: 13px;
+    line-height: 1.6;
+    font-family: inherit;
+    outline: none;
+    box-shadow: 0 1px 3px rgba(24, 24, 27, 0.08);
+    transition: border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard);
+}
+
+.msg-edit-box textarea:focus {
+    border-color: #6366f1;
+    box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.14);
+}
+
+.msg-edit-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 8px;
+}
+
+.msg-edit-actions button {
+    border: 1px solid transparent;
+    border-radius: 10px;
+    padding: 6px 18px;
+    font-size: 13px;
+    line-height: 1.4;
+    cursor: pointer;
+    transition: background var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard);
+}
+
+.edit-cancel {
+    background: var(--bg-card);
+    color: var(--text2);
+    border-color: #e4e4e7;
+}
+
+.edit-cancel:hover {
+    background: var(--bg);
+}
+
+.edit-confirm {
+    background: linear-gradient(135deg, #4f46e5, #6366f1);
+    color: #fff;
+    box-shadow: 0 1px 2px rgba(79, 70, 229, 0.35);
+}
+
+.edit-confirm:hover {
+    box-shadow: 0 2px 8px rgba(79, 70, 229, 0.4);
+}
+
+.edit-confirm:disabled,
+.edit-cancel:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
 }
 
 .msg-user .user-bubble h1, .msg-user .user-bubble h2, .msg-user .user-bubble h3 {
@@ -2067,7 +2335,7 @@ button {
     font-size: 12px;
     font-weight: 600;
     color: var(--text2);
-    transition: background 0.15s;
+    transition: background var(--dur-fast) var(--ease-standard);
 }
 
 .tool-header:hover {
@@ -2094,14 +2362,14 @@ button {
 
 .tool-header .tool-arrow {
     font-size: 10px;
-    transition: transform 0.15s;
+    transition: transform var(--dur-fast) var(--ease-standard);
     display: inline-flex;
     color: var(--muted);
 }
 
 .tool-header .tool-arrow svg {
     margin: 0;
-    transition: transform 0.15s;
+    transition: transform var(--dur-fast) var(--ease-standard);
 }
 
 .tool-panel.expanded .tool-header .tool-arrow svg {
@@ -2118,12 +2386,7 @@ button {
 }
 
 .tool-body {
-    display: none;
     padding: 0 12px 12px;
-}
-
-.tool-panel.expanded .tool-body {
-    display: block;
 }
 
 .tool-section {
@@ -2201,7 +2464,7 @@ button {
 
 .ai-tool-inline .tool-header .tool-arrow {
     font-size: 10px;
-    transition: transform 0.15s;
+    transition: transform var(--dur-fast) var(--ease-standard);
 }
 
 .ai-tool-inline .tool-panel.expanded .tool-header .tool-arrow svg {
@@ -2209,12 +2472,7 @@ button {
 }
 
 .ai-tool-inline .tool-body {
-    display: none;
     padding: 0 10px 10px;
-}
-
-.ai-tool-inline .tool-panel.expanded .tool-body {
-    display: block;
 }
 
 .ai-tool-inline .tool-section {
@@ -2268,7 +2526,7 @@ button {
     font-size: 12px;
     font-weight: 500;
     color: var(--thinking-color);
-    transition: background 0.15s;
+    transition: background var(--dur-fast) var(--ease-standard);
 }
 
 .think-header:hover {
@@ -2277,13 +2535,13 @@ button {
 
 .think-header .think-arrow {
     font-size: 10px;
-    transition: transform 0.15s;
+    transition: transform var(--dur-fast) var(--ease-standard);
     display: inline-flex;
 }
 
 .think-header .think-arrow svg {
     margin: 0;
-    transition: transform 0.15s;
+    transition: transform var(--dur-fast) var(--ease-standard);
 }
 
 .think-box.expanded .think-header .think-arrow svg {
@@ -2325,7 +2583,7 @@ button {
     align-items: center;
     justify-content: center;
     box-shadow: var(--shadow-md);
-    transition: all 0.15s;
+    transition: all var(--dur-fast) var(--ease-standard);
 }
 
 .scroll-jump-btn svg {
@@ -2336,6 +2594,26 @@ button {
     background: var(--accent);
     color: #fff;
     border-color: var(--accent);
+}
+
+.scroll-diag {
+    position: fixed;
+    right: 26px;
+    bottom: 132px;
+    z-index: 11;
+    max-width: min(560px, 60vw);
+    padding: 4px 10px;
+    border-radius: 6px;
+    background: rgba(220, 38, 38, .92);
+    color: #fff;
+    font-size: 11.5px;
+    line-height: 1.45;
+    word-break: break-all;
+    pointer-events: none;
+}
+
+.scroll-diag.neutral {
+    background: rgba(24, 24, 27, .82);
 }
 
 .diagram-card {
@@ -2627,7 +2905,7 @@ button {
     border-radius: 8px;
     background: var(--bg-card);
     padding: 8px 10px;
-    transition: border-color .12s, background .12s;
+    transition: border-color var(--dur-fast) var(--ease-standard), background var(--dur-fast) var(--ease-standard);
 }
 
 .gate-option:hover {
@@ -2674,32 +2952,73 @@ button {
     display: flex;
     align-items: center;
     gap: 6px;
-    font-size: 13px;
-    font-weight: 700;
-    color: var(--accent);
-    margin-bottom: 8px;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.4px;
+    color: #b45309;
+    margin-bottom: 10px;
+}
+
+.ask-head svg {
+    margin: 0;
 }
 
 .ask-question {
+    font-size: 15px;
+    line-height: 1.65;
+    color: var(--text);
+    margin-bottom: 12px;
     background: #fff;
     border: 1px solid var(--accent-soft-border);
     border-radius: 8px;
     padding: 10px 12px;
-    font-size: 13px;
-    line-height: 1.55;
-    color: var(--text);
-    margin-bottom: 10px;
 }
 
 .ask-question p {
-    margin: 0;
+    margin: 0 0 8px;
+}
+
+.ask-question p:last-child {
+    margin-bottom: 0;
+}
+
+.ask-question ul,
+.ask-question ol {
+    margin: 6px 0 8px;
+    padding-left: 20px;
+}
+
+.ask-question li {
+    margin: 3px 0;
+}
+
+.ask-question code {
+    background: var(--code-bg);
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-family: var(--font-code);
+    font-size: 0.92em;
+}
+
+.ask-question pre {
+    background: var(--code-bg);
+    border-radius: 6px;
+    padding: 8px 10px;
+    overflow-x: auto;
+    margin: 6px 0 10px;
+}
+
+.ask-options-label {
+    font-size: 12px;
+    color: var(--text2);
+    margin-bottom: 6px;
 }
 
 .ask-options {
     display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin-bottom: 10px;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 12px;
 }
 
 .ask-option {
@@ -2707,21 +3026,54 @@ button {
     border: 1px solid var(--border);
     border-radius: 8px;
     background: var(--bg-card);
-    padding: 7px 14px;
-    font-size: 13px;
+    width: 100%;
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 12px;
+    font-size: 13.5px;
     color: var(--text);
-    transition: border-color .12s, background .12s;
+    text-align: left;
+    transition: border-color var(--dur-fast) var(--ease-standard),
+    background var(--dur-fast) var(--ease-standard);
 }
 
 .ask-option:hover {
     border-color: var(--accent);
 }
 
+.ask-option .ask-option-dot {
+    flex-shrink: 0;
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    border: 2px solid #c4c4cc;
+    box-sizing: border-box;
+    transition: border-color var(--dur-fast) var(--ease-standard);
+}
+
 .ask-option.selected {
     border-color: var(--accent);
-    background: #fff;
-    color: var(--accent);
-    font-weight: 600;
+    background: var(--accent-soft);
+}
+
+.ask-option.selected .ask-option-dot {
+    border-color: var(--accent);
+    background: radial-gradient(circle, var(--accent) 0 55%, transparent 60%);
+}
+
+.ask-option-text {
+    flex: 1;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.ask-custom-label {
+    font-size: 12px;
+    color: var(--text2);
+    margin-bottom: 6px;
 }
 
 .ask-custom textarea {
@@ -2798,6 +3150,190 @@ button {
     flex-direction: column;
     gap: 4px;
     line-height: 1.55;
+}
+
+.gate-route {
+    margin: 4px 0 12px;
+    padding: 10px 12px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+}
+
+.gate-route-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text);
+    margin-bottom: 8px;
+}
+
+.gate-route-flow {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.gate-route-step {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px 8px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-size: 12.5px;
+    color: var(--text);
+    background: var(--bg);
+}
+
+.route-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.route-desc {
+    font-size: 12px;
+    line-height: 1.55;
+    color: var(--text2);
+    white-space: pre-wrap;
+    word-break: break-word;
+    border-top: 1px dashed var(--border);
+    padding-top: 4px;
+}
+
+.gate-route-tabs {
+    display: flex;
+    gap: 6px;
+    margin-bottom: 8px;
+    flex-wrap: wrap;
+}
+
+.gate-route-tab {
+    padding: 3px 12px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text2);
+    font-size: 12.5px;
+    cursor: pointer;
+}
+
+.gate-route-tab.active {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: var(--accent-soft);
+    font-weight: 600;
+}
+
+.gate-route-group {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 6px;
+    position: relative;
+    padding: 4px;
+    border: 1px dashed var(--accent);
+    border-radius: 8px;
+}
+
+.gate-route-parallel-mark {
+    position: absolute;
+    top: -9px;
+    right: 10px;
+    font-size: 11px;
+    color: var(--accent);
+    background: var(--bg-card);
+    padding: 0 6px;
+}
+
+.gate-route-files {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px dashed var(--border);
+}
+
+.gate-route-files-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text);
+    margin-bottom: 6px;
+}
+
+.gate-route-file-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    max-height: 260px;
+    overflow-y: auto;
+}
+
+.gate-route-file-list li {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    min-width: 0;
+    font-size: 12px;
+    line-height: 1.5;
+}
+
+.route-file-tag {
+    flex-shrink: 0;
+    padding: 0 5px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    font-size: 11px;
+    line-height: 16px;
+    color: var(--text2);
+}
+
+.route-file-tag.is-new {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+
+.route-file-tag.is-modify {
+    color: var(--muted);
+}
+
+.route-file-path {
+    font-family: var(--mono, monospace);
+    font-size: 11.5px;
+    color: var(--text2);
+    word-break: break-all;
+}
+
+.route-id {
+    flex-shrink: 0;
+    font-family: var(--mono, monospace);
+    font-size: 11.5px;
+    color: var(--muted);
+}
+
+.route-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.route-type {
+    flex-shrink: 0;
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--accent-soft);
+    color: var(--accent);
 }
 
 .choice-option-text {
@@ -2897,7 +3433,7 @@ button {
     flex-direction: column;
     gap: 14px;
     border: 1px solid rgba(228, 228, 231, 0.6);
-    animation: modalIn 0.2s ease;
+    animation: modalIn var(--dur-base) var(--ease-standard);
 }
 
 .planning-title {
@@ -2990,7 +3526,7 @@ button {
     font-weight: 600;
     display: inline-flex;
     align-items: center;
-    transition: all 0.15s;
+    transition: all var(--dur-fast) var(--ease-standard);
 }
 
 .llm-error-card .retry-btn:hover {
@@ -3105,7 +3641,7 @@ button {
     display: block;
     height: 100%;
     border-radius: 2px;
-    transition: width 0.3s;
+    transition: width var(--dur-slow) var(--ease-standard);
 }
 
 .tus-row {
@@ -3248,7 +3784,7 @@ button {
     outline: none;
     resize: none;
     min-height: 52px;
-    transition: border-color 0.15s, box-shadow 0.15s;
+    transition: border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard);
 }
 
 .intervene-bar textarea:focus {
@@ -3277,7 +3813,7 @@ button {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    transition: all 0.15s;
+    transition: all var(--dur-fast) var(--ease-standard);
     flex-shrink: 0;
 }
 
@@ -3354,7 +3890,7 @@ button {
     font-weight: 600;
     display: inline-flex;
     align-items: center;
-    transition: all 0.15s;
+    transition: all var(--dur-fast) var(--ease-standard);
 }
 
 .compress-btn:hover {
@@ -3377,7 +3913,7 @@ button {
     font-weight: 600;
     display: inline-flex;
     align-items: center;
-    transition: all 0.15s;
+    transition: all var(--dur-fast) var(--ease-standard);
 }
 
 .autoscroll-toggle svg {
@@ -3407,7 +3943,7 @@ button {
     font-size: 13px;
     font-weight: 600;
     cursor: pointer;
-    transition: all 0.15s ease;
+    transition: all var(--dur-fast) var(--ease-standard);
     white-space: nowrap;
     line-height: 1.4;
     flex-shrink: 0;
@@ -3451,7 +3987,7 @@ button {
     font-size: 13px;
     font-weight: 600;
     cursor: pointer;
-    transition: all 0.15s ease;
+    transition: all var(--dur-fast) var(--ease-standard);
     white-space: nowrap;
     line-height: 1.4;
     flex-shrink: 0;
@@ -3467,7 +4003,7 @@ button {
     height: 8px;
     border-radius: 50%;
     background: var(--muted);
-    transition: all 0.15s ease;
+    transition: all var(--dur-fast) var(--ease-standard);
 }
 
 .auto-approve-toggle.active {
@@ -3507,7 +4043,7 @@ button {
     cursor: pointer;
     max-width: 80%;
     text-align: center;
-    animation: toastIn 0.2s ease;
+    animation: toastIn var(--dur-base) var(--ease-standard);
 }
 
 .error-toast.success {
@@ -3635,12 +4171,102 @@ button {
     outline: none;
     width: 100%;
     box-sizing: border-box;
-    transition: border-color 0.15s, box-shadow 0.15s;
+    transition: border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard);
 }
 
 .text-input:focus {
     border-color: var(--accent);
     box-shadow: var(--focus-ring);
+}
+
+.model-select {
+    position: relative;
+    display: flex;
+    align-items: center;
+    padding-right: 4px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-sizing: border-box;
+    transition: border-color var(--dur-fast) var(--ease-standard),
+    box-shadow var(--dur-fast) var(--ease-standard);
+}
+
+.model-select:focus-within {
+    border-color: var(--accent);
+    box-shadow: var(--focus-ring);
+}
+
+.model-select > input {
+    flex: 1;
+    min-width: 0;
+    padding: 9px 0 9px 12px;
+    background: transparent;
+    border: none;
+    color: var(--text);
+    font-size: 13px;
+    font-family: inherit;
+    outline: none;
+    box-sizing: border-box;
+}
+
+.model-select-caret {
+    flex: none;
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1;
+    padding: 10px 8px;
+    cursor: pointer;
+    transition: color var(--dur-fast) var(--ease-standard);
+}
+
+.model-select-caret:hover,
+.model-select:focus-within .model-select-caret {
+    color: var(--text);
+}
+
+.model-select-list {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    right: 0;
+    z-index: 40;
+    max-height: 220px;
+    overflow-y: auto;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
+}
+
+.model-select-item {
+    display: block;
+    width: 100%;
+    padding: 7px 12px;
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid var(--border);
+    color: var(--text);
+    font-size: 13px;
+    font-family: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.model-select-item:last-child {
+    border-bottom: none;
+}
+
+.model-select-item:hover {
+    background: var(--bg);
+}
+
+.model-select-empty {
+    padding: 8px 12px;
+    color: var(--muted);
+    font-size: 12px;
 }
 
 .text-input:read-only {
@@ -3707,6 +4333,15 @@ button {
 }
 
 .dtc-summary {
+    font-size: 12.5px;
+    color: var(--text2);
+    font-variant-numeric: tabular-nums;
+}
+
+.dtc-fields {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 16px;
     font-size: 12.5px;
     color: var(--text2);
     font-variant-numeric: tabular-nums;
@@ -3780,6 +4415,7 @@ button {
     border-radius: 3px 3px 0 0;
     overflow: hidden;
     cursor: default;
+    transition: height var(--dur-slow) var(--ease-standard);
 }
 
 .dtc-seg {
@@ -3872,7 +4508,7 @@ button {
     color: var(--text);
     white-space: nowrap;
     user-select: none;
-    transition: background 0.1s;
+    transition: background var(--dur-fast) var(--ease-standard);
     border-radius: 6px;
     margin: 0 4px;
 }
@@ -3907,7 +4543,7 @@ button {
 
 .ft-arrow svg {
     margin: 0;
-    transition: transform 0.12s;
+    transition: transform var(--dur-fast) var(--ease-standard);
 }
 
 .ft-arrow.open svg {
@@ -4419,6 +5055,31 @@ button {
         grid-template-columns: 1fr;
     }
 
+    .opt-cards--modes {
+        grid-template-columns: 1fr;
+        gap: 8px;
+    }
+
+    .opt-cards--modes .opt-card {
+        flex-direction: row;
+        align-items: center;
+        justify-content: center;
+        padding: 10px 12px;
+    }
+
+    .opt-cards--modes .opt-card-title {
+        font-size: 13px;
+        text-align: center;
+    }
+
+    .opt-cards--modes .opt-card-desc {
+        display: none;
+    }
+
+    .modal-create {
+        padding: 20px 18px;
+    }
+
     .ws-dir-list {
         max-height: 42vh;
     }
@@ -4527,7 +5188,7 @@ button {
         z-index: 100;
         width: min(288px, 85vw);
         transform: translateX(-100%);
-        transition: transform 0.25s ease;
+        transition: transform var(--dur-slow) var(--ease-standard);
         box-shadow: var(--shadow-lg);
     }
 
@@ -4882,5 +5543,45 @@ button {
 
     .progress-wrap {
         padding: 12px 14px 10px;
+    }
+}
+
+
+@keyframes pageIn {
+    from {
+        opacity: 0;
+    }
+    to {
+        opacity: 1;
+    }
+}
+
+.page-fade {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    animation: pageIn var(--dur-slow) var(--ease-standard);
+}
+
+.fade-in {
+    animation: pageIn var(--dur-slow) var(--ease-standard);
+}
+
+button:where(:not(:disabled)) {
+    transition: transform var(--dur-fast) var(--ease-standard);
+}
+
+button:where(:not(:disabled)):active {
+    transform: scale(0.97);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
     }
 }

@@ -33,7 +33,7 @@ def _handle_timeout(proc: subprocess.Popen, is_windows: bool) -> tuple:
         try:
             subprocess.run(
                 ['taskkill', '/T', '/F', '/PID', str(proc.pid)],
-                capture_output=True, timeout=10
+                capture_output=True, timeout=10, shell=False
             )
         except Exception:
             pass
@@ -60,6 +60,7 @@ def _run_subprocess(tmp_path: str) -> tuple:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         creationflags=creationflags,
+        shell=False,
     )
 
     try:
